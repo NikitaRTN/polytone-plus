@@ -1,0 +1,738 @@
+//! Resource-pack Polytone compatibility augmentation layer.
+//!
+//! Runs whenever Horizon composes or reloads resource packs (`compose_root`), returning a
+//! virtual overlay of synthesized/adapted files layered over the merged pack source:
+//!
+//! 1. `polytone/global_expressions/**.json` -> loaded and expanded for `g.value('...')`.
+//! 2. `polytone/post_shaders/**.json` -> mirrored into `polytone/post_chains/**.json`
+//!    (with `g.value(...)` and `FrameHost` compatibility rewrites).
+//! 3. `assets/minecraft/post_effect/end_of_frame.json` + `polytone/shader_modifiers/post/**.json`
+//!    -> synthesized into `assets/polytone_plus/polytone/post_chains/end_of_frame.json`
+//!    so packs such as Visual Effects+ run their end-of-frame lens flare & post effects.
+//! 4. `polytone/post_chains/**.json` -> adapted if they reference `g.value(...)` or
+//!    methods missing from Horizon's `FrameHost`.
+//! 5. Core shaders (`shaders/core/{sky,stars,entity,item}.{vsh,fsh}`) -> extra Polytone
+//!    uniform blocks unsupported by Horizon's core pipelines are converted to safe
+//!    local constant fallbacks so the shaders compile instead of being rejected by wgpu.
+//! 6. `custom_particles/**.json`, `entity_modifiers/**.json`, `block_modifiers/**.json`
+//!    -> particle/emitter expressions using methods missing from Horizon's `ParticleHost`
+//!    (`o.inWater`, `o.flying`, `c.pitch`, `c.yaw`, `hasBlockTag`) are adapted cleanly.
+//! 7. `polytone/sound_events.csv` -> missing sound events with matching `.ogg` assets are
+//!    supplemented into `<namespace>/sounds.json`.
+//! 8. `polytone/fluid_modifiers/**.json` -> `fog_colormap` / `fog_radius` / `fog_fade`
+//!    entries that Horizon's flat fluid-fog reader skips are forwarded as environment
+//!    attribute dimension modifiers where possible.
+//! 9. `polytone/block_modifiers/**.json` -> `sound_type` and `map_color` overrides are
+//!    compiled into the active runtime table for Horizon's block sound and map color hooks.
+
+use crate::block_mods::{self, BlockModifierTable};
+use crate::expr_rewrite::{GlobalExpressions, rewrite_frame_expr, rewrite_particle_expr};
+use crate::glsl_compat::sanitize_core_shader;
+use crate::json::Json;
+use crate::target::{implicit_id, is_ignored, normalize_id};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Inspects the merged resource-pack file list and returns virtual overlay files
+/// (`relative_path -> bytes`) to layer on top of Horizon's `ResourceSource`.
+pub fn augment_resource_pack<F>(files: &[String], read: F) -> BTreeMap<String, Vec<u8>>
+where
+    F: Fn(&str) -> Option<Vec<u8>>,
+{
+    let file_set: BTreeSet<&str> = files.iter().map(String::as_str).collect();
+    let mut overlay: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+
+    // 1. Collect all `polytone/global_expressions/**.json`.
+    let mut globals = GlobalExpressions::default();
+    for path in files {
+        if is_polytone_kind(path, "global_expressions")
+            && let Some(json) = read_json(&read, path)
+        {
+            globals.insert_from_path(path, &json);
+        }
+    }
+
+    // 2. Collect all `polytone/shader_modifiers/**.json`, keyed by `<ns>:<shader_path>`.
+    let mut shader_modifiers: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for path in files {
+        if let Some(shader_id) = implicit_id(path, "shader_modifiers")
+            && let Some(json) = read_json(&read, path)
+            && !is_ignored(&json)
+            && let Some(obj) = json.as_object()
+        {
+            let mut uniforms = BTreeMap::new();
+            for (k, v) in obj {
+                if k == "polytone_ignore" || k == "polytone_condition" {
+                    continue;
+                }
+                if let Some(expr) = json_to_expr_string(v) {
+                    let rewritten = rewrite_frame_expr(&expr, &globals).unwrap_or(expr);
+                    uniforms.insert(k.clone(), rewritten);
+                }
+            }
+            if !uniforms.is_empty() {
+                shader_modifiers.insert(shader_id, uniforms);
+            }
+        }
+    }
+
+    // 3. Mirror `polytone/post_shaders/**.json` into `polytone/post_chains/**.json`,
+    //    and adapt any existing `post_chains/**.json` using missing FrameHost methods.
+    for path in files {
+        if is_polytone_kind(path, "post_shaders")
+            && let Some(mut json) = read_json(&read, path)
+        {
+            if is_ignored(&json) {
+                continue;
+            }
+            rewrite_post_chain_json(&mut json, &globals);
+            let target_path = path.replacen("/polytone/post_shaders/", "/polytone/post_chains/", 1);
+            if !file_set.contains(target_path.as_str()) {
+                overlay.insert(target_path, json.to_json_string().into_bytes());
+            }
+        } else if is_polytone_kind(path, "post_chains")
+            && let Some(mut json) = read_json(&read, path)
+            && !is_ignored(&json)
+            && rewrite_post_chain_json(&mut json, &globals)
+        {
+            overlay.insert(path.clone(), json.to_json_string().into_bytes());
+        }
+    }
+
+    // 4. Synthesize a Polytone post_chain for `assets/minecraft/post_effect/end_of_frame.json`
+    //    (used by packs such as Visual Effects+ for lens flare / glare) if not already wired.
+    let eof_path = "assets/minecraft/post_effect/end_of_frame.json";
+    if file_set.contains(eof_path)
+        && let Some(eof_json) = read_json(&read, eof_path)
+        && !any_post_chain_targets(files, &overlay, &read, "minecraft:end_of_frame")
+    {
+        let mut uniforms = BTreeMap::new();
+        if let Some(passes) = eof_json.get("passes").and_then(Json::as_array) {
+            for pass in passes {
+                for key in ["vertex_shader", "fragment_shader"] {
+                    if let Some(shader) = pass.get(key).and_then(Json::as_str) {
+                        let shader_id = normalize_id(shader);
+                        if let Some(map) = shader_modifiers.get(&shader_id) {
+                            for (u_name, u_expr) in map {
+                                uniforms.insert(u_name.clone(), Json::String(u_expr.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut chain = BTreeMap::new();
+        chain.insert(
+            "post_chain".to_owned(),
+            Json::String("minecraft:end_of_frame".to_owned()),
+        );
+        if !uniforms.is_empty() {
+            chain.insert("expression_uniforms".to_owned(), Json::Object(uniforms));
+        }
+        overlay.insert(
+            "assets/polytone_plus/polytone/post_chains/end_of_frame.json".to_owned(),
+            Json::Object(chain).to_json_string().into_bytes(),
+        );
+    }
+
+    // 5. Sanitize unsupported extra Polytone uniform blocks in core shaders that Horizon's
+    //    `core_sky` / `core_models` pipelines cannot bind.
+    for &(shader_path, allow_lighting) in &[
+        ("assets/minecraft/shaders/core/sky.vsh", false),
+        ("assets/minecraft/shaders/core/sky.fsh", false),
+        ("assets/minecraft/shaders/core/stars.vsh", false),
+        ("assets/minecraft/shaders/core/stars.fsh", false),
+        ("assets/minecraft/shaders/core/entity.vsh", true),
+        ("assets/minecraft/shaders/core/entity.fsh", true),
+        ("assets/minecraft/shaders/core/item.vsh", true),
+        ("assets/minecraft/shaders/core/item.fsh", true),
+    ] {
+        if file_set.contains(shader_path)
+            && let Some(bytes) = read(shader_path)
+            && let Ok(text) = String::from_utf8(bytes)
+            && let Some(fixed) = sanitize_core_shader(&text, allow_lighting)
+        {
+            overlay.insert(shader_path.to_owned(), fixed.into_bytes());
+        }
+    }
+
+    // 6. Adapt `custom_particles`, `entity_modifiers`, `block_modifiers`, `biome_modifiers`,
+    //    `dimension_modifiers`, and extract block `sound_type` / `map_color` overrides.
+    let mut parsed_block_mods: Vec<(String, Json)> = Vec::new();
+    for path in files {
+        if is_polytone_kind(path, "custom_particles") || is_polytone_kind(path, "entity_modifiers") {
+            if let Some(mut json) = read_json(&read, path)
+                && !is_ignored(&json)
+                && rewrite_particle_json(&mut json, &globals)
+            {
+                overlay.insert(path.clone(), json.to_json_string().into_bytes());
+            }
+        } else if is_polytone_kind(path, "block_modifiers") {
+            if let Some(mut json) = read_json(&read, path)
+                && !is_ignored(&json)
+            {
+                if rewrite_particle_json(&mut json, &globals) {
+                    overlay.insert(path.clone(), json.to_json_string().into_bytes());
+                }
+                parsed_block_mods.push((path.clone(), json));
+            }
+        } else if (is_polytone_kind(path, "biome_modifiers")
+            || is_polytone_kind(path, "dimension_modifiers"))
+            && let Some(mut json) = read_json(&read, path)
+            && !is_ignored(&json)
+            && rewrite_attributes_json(&mut json, &globals)
+        {
+            overlay.insert(path.clone(), json.to_json_string().into_bytes());
+        }
+    }
+
+    // Publish active block sound_type & map_color overrides atomically.
+    let table = BlockModifierTable::from_entries(
+        parsed_block_mods.iter().map(|(p, j)| (p.as_str(), j)),
+    );
+    block_mods::set_active(table);
+
+    // 7. Process `polytone/sound_events.csv` entries missing from `<namespace>/sounds.json`.
+    augment_sound_events_csv(files, &file_set, &read, &mut overlay);
+
+    // 8. Adapt `polytone/fluid_modifiers/**.json` fog colormaps & expressions into
+    //    `dimension_modifiers` environment attribute layers when Horizon's flat reader skips them.
+    augment_fluid_fog_modifiers(files, &globals, &read, &mut overlay);
+
+    overlay
+}
+
+fn is_polytone_kind(relative: &str, kind: &str) -> bool {
+    implicit_id(relative, kind).is_some()
+}
+
+fn read_json<F: Fn(&str) -> Option<Vec<u8>>>(read: &F, path: &str) -> Option<Json> {
+    let bytes = read(path)?;
+    let text = String::from_utf8(bytes).ok()?;
+    Json::parse(&text).ok()
+}
+
+fn json_to_expr_string(v: &Json) -> Option<String> {
+    match v {
+        Json::String(s) => Some(s.clone()),
+        Json::Number(n) => Some(n.to_string()),
+        Json::Bool(b) => Some(if *b { "1" } else { "0" }.to_owned()),
+        _ => None,
+    }
+}
+
+fn rewrite_post_chain_json(json: &mut Json, globals: &GlobalExpressions) -> bool {
+    let Some(obj) = json.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    if let Some(Json::String(cond)) = obj.get_mut("activation_condition")
+        && let Some(rewritten) = rewrite_frame_expr(cond, globals)
+    {
+        *cond = rewritten;
+        changed = true;
+    }
+    if let Some(Json::Object(uniforms)) = obj.get_mut("expression_uniforms") {
+        for v in uniforms.values_mut() {
+            if let Json::String(expr) = v
+                && let Some(rewritten) = rewrite_frame_expr(expr, globals)
+            {
+                *expr = rewritten;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn rewrite_attributes_json(json: &mut Json, globals: &GlobalExpressions) -> bool {
+    let Some(attrs) = json.as_object_mut().and_then(|o| o.get_mut("attributes_modifiers")) else {
+        return false;
+    };
+    rewrite_frame_strings_recursive(attrs, globals)
+}
+
+fn rewrite_frame_strings_recursive(val: &mut Json, globals: &GlobalExpressions) -> bool {
+    match val {
+        Json::String(s) => {
+            if let Some(rewritten) = rewrite_frame_expr(s, globals) {
+                *s = rewritten;
+                true
+            } else {
+                false
+            }
+        }
+        Json::Array(arr) => {
+            let mut changed = false;
+            for item in arr {
+                if rewrite_frame_strings_recursive(item, globals) {
+                    changed = true;
+                }
+            }
+            changed
+        }
+        Json::Object(map) => {
+            let mut changed = false;
+            for (k, v) in map {
+                if matches!(k.as_str(), "modifier" | "targets" | "colormap") {
+                    continue;
+                }
+                if rewrite_frame_strings_recursive(v, globals) {
+                    changed = true;
+                }
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+/// Expression-bearing keys inside `custom_particles`, `block_modifiers`, and `entity_modifiers`.
+const PARTICLE_EXPR_KEYS: &[&str] = &[
+    "chance",
+    "count",
+    "x",
+    "y",
+    "z",
+    "dx",
+    "dy",
+    "dz",
+    "red",
+    "green",
+    "blue",
+    "alpha",
+    "r",
+    "g",
+    "b",
+    "a",
+    "roll",
+    "size",
+    "custom",
+    "lifetime",
+    "friction",
+    "gravity",
+    "volume",
+    "pitch",
+    "remove_condition",
+    "kill_condition",
+];
+
+fn rewrite_particle_json(json: &mut Json, globals: &GlobalExpressions) -> bool {
+    rewrite_particle_value(json, globals, false)
+}
+
+fn rewrite_particle_value(val: &mut Json, globals: &GlobalExpressions, inside_customs: bool) -> bool {
+    match val {
+        Json::Object(map) => {
+            let mut changed = false;
+            for (k, v) in map.iter_mut() {
+                if inside_customs || PARTICLE_EXPR_KEYS.contains(&k.as_str()) {
+                    if let Json::String(s) = v
+                        && let Some(rewritten) = rewrite_particle_expr(s, globals)
+                    {
+                        *s = rewritten;
+                        changed = true;
+                    }
+                } else if k == "customs" {
+                    if rewrite_particle_value(v, globals, true) {
+                        changed = true;
+                    }
+                } else if matches!(
+                    k.as_str(),
+                    "initializer"
+                        | "ticker"
+                        | "particle_emitters"
+                        | "emitters"
+                        | "sound_emitters"
+                        | "death_emitters"
+                ) && rewrite_particle_value(v, globals, false)
+                {
+                    changed = true;
+                }
+            }
+            changed
+        }
+        Json::Array(arr) => {
+            let mut changed = false;
+            for item in arr {
+                if rewrite_particle_value(item, globals, inside_customs) {
+                    changed = true;
+                }
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+fn any_post_chain_targets<F: Fn(&str) -> Option<Vec<u8>>>(
+    files: &[String],
+    overlay: &BTreeMap<String, Vec<u8>>,
+    read: &F,
+    target_effect: &str,
+) -> bool {
+    for path in files {
+        if is_polytone_kind(path, "post_chains")
+            && let Some(json) = read_json(read, path)
+            && !is_ignored(&json)
+            && let Some(effect) = json.get("post_chain").and_then(Json::as_str)
+            && normalize_id(effect) == target_effect
+        {
+            return true;
+        }
+    }
+    for (path, bytes) in overlay {
+        if is_polytone_kind(path, "post_chains")
+            && let Ok(text) = std::str::from_utf8(bytes)
+            && let Ok(json) = Json::parse(text)
+            && let Some(effect) = json.get("post_chain").and_then(Json::as_str)
+            && normalize_id(effect) == target_effect
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Ensures sound events declared in `assets/<ns>/polytone/sound_events.csv` are present in
+/// `assets/<ns>/sounds.json` when a matching `.ogg` asset exists under `assets/<ns>/sounds/`.
+fn augment_sound_events_csv<F: Fn(&str) -> Option<Vec<u8>>>(
+    files: &[String],
+    file_set: &BTreeSet<&str>,
+    read: &F,
+    overlay: &mut BTreeMap<String, Vec<u8>>,
+) {
+    for path in files {
+        let Some(rest) = path.strip_prefix("assets/") else {
+            continue;
+        };
+        let Some((ns, tail)) = rest.split_once('/') else {
+            continue;
+        };
+        if tail != "polytone/sound_events.csv" {
+            continue;
+        }
+        let Some(bytes) = read(path) else {
+            continue;
+        };
+        let Ok(csv) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let sounds_json_path = format!("assets/{ns}/sounds.json");
+        let mut sounds_map = read_json(read, &sounds_json_path)
+            .and_then(|j| match j {
+                Json::Object(o) => Some(o),
+                _ => None,
+            })
+            .unwrap_or_default();
+
+        let mut added = false;
+        for line in csv.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            for token in trimmed.split(',') {
+                let raw_event = token.trim();
+                if raw_event.is_empty() {
+                    continue;
+                }
+                let event_key = raw_event
+                    .strip_prefix(&format!("{ns}:"))
+                    .unwrap_or(raw_event);
+                if sounds_map.contains_key(event_key) {
+                    continue;
+                }
+                let candidate_rel = event_key.replace('.', "/");
+                let candidate_ogg = format!("assets/{ns}/sounds/{candidate_rel}.ogg");
+                if file_set.contains(candidate_ogg.as_str()) {
+                    let mut entry = BTreeMap::new();
+                    entry.insert(
+                        "sounds".to_owned(),
+                        Json::Array(vec![Json::String(format!("{ns}:{candidate_rel}"))]),
+                    );
+                    sounds_map.insert(event_key.to_owned(), Json::Object(entry));
+                    added = true;
+                }
+            }
+        }
+        if added {
+            overlay.insert(
+                sounds_json_path,
+                Json::Object(sounds_map).to_json_string().into_bytes(),
+            );
+        }
+    }
+}
+
+/// Forwards Polytone `fluid_modifiers` fog colormap IDs / expressions into
+/// `dimension_modifiers` environment attribute layers (`minecraft:visual/water_fog_color`,
+/// `minecraft:visual/water_fog_end_distance`, `minecraft:visual/lava_fog_end_distance`)
+/// whenever they use forms Horizon's flat fluid-fog reader does not parse.
+fn augment_fluid_fog_modifiers<F: Fn(&str) -> Option<Vec<u8>>>(
+    files: &[String],
+    globals: &GlobalExpressions,
+    read: &F,
+    overlay: &mut BTreeMap<String, Vec<u8>>,
+) {
+    let mut water_attrs: BTreeMap<String, Json> = BTreeMap::new();
+    let mut lava_attrs: BTreeMap<String, Json> = BTreeMap::new();
+
+    for path in files {
+        let Some(implicit) = implicit_id(path, "fluid_modifiers") else {
+            continue;
+        };
+        let Some(json) = read_json(read, path) else {
+            continue;
+        };
+        if is_ignored(&json) {
+            continue;
+        }
+        let targets = crate::target::Targets::parse(json.get("targets"), Some(&implicit));
+        let is_water =
+            targets.matches("minecraft:water") || targets.matches("minecraft:flowing_water");
+        let is_lava =
+            targets.matches("minecraft:lava") || targets.matches("minecraft:flowing_lava");
+        if !is_water && !is_lava {
+            continue;
+        }
+
+        // Non-hex `fog_colormap` is a colormap ID that Horizon's flat `FluidFogs` skips.
+        if let Some(Json::String(cm)) = json.get("fog_colormap")
+            && !looks_like_hex_color(cm)
+        {
+            let cm_id = normalize_id(cm);
+            let expr = format!("colormap('{cm_id}', c.x(), c.y(), c.z())");
+            if is_water {
+                let mut layer = BTreeMap::new();
+                layer.insert("argument".to_owned(), Json::String(expr));
+                layer.insert("modifier".to_owned(), Json::String("override".to_owned()));
+                water_attrs.insert(
+                    "minecraft:visual/water_fog_color".to_owned(),
+                    Json::Object(layer),
+                );
+            }
+        }
+
+        // Non-numeric string `fog_radius` is an expression that Horizon's flat `FluidFogs` skips.
+        if let Some(Json::String(rad)) = json.get("fog_radius")
+            && rad.trim().parse::<f64>().is_err()
+        {
+            let rewritten = rewrite_frame_expr(rad, globals).unwrap_or_else(|| rad.clone());
+            let mut layer = BTreeMap::new();
+            layer.insert("argument".to_owned(), Json::String(rewritten));
+            layer.insert("modifier".to_owned(), Json::String("multiply".to_owned()));
+            if is_water {
+                water_attrs.insert(
+                    "minecraft:visual/water_fog_end_distance".to_owned(),
+                    Json::Object(layer.clone()),
+                );
+            }
+            if is_lava {
+                lava_attrs.insert(
+                    "minecraft:visual/lava_fog_end_distance".to_owned(),
+                    Json::Object(layer),
+                );
+            }
+        }
+    }
+
+    let mut combined = water_attrs;
+    combined.extend(lava_attrs);
+    if !combined.is_empty() {
+        let mut root = BTreeMap::new();
+        root.insert(
+            "targets".to_owned(),
+            Json::Array(vec![
+                Json::String("minecraft:overworld".to_owned()),
+                Json::String("minecraft:the_nether".to_owned()),
+                Json::String("minecraft:the_end".to_owned()),
+            ]),
+        );
+        root.insert("priority".to_owned(), Json::Number(-10.0));
+        root.insert("attributes_modifiers".to_owned(), Json::Object(combined));
+        overlay.insert(
+            "assets/polytone_plus/polytone/dimension_modifiers/fluid_fog_compat.json".to_owned(),
+            Json::Object(root).to_json_string().into_bytes(),
+        );
+    }
+}
+
+fn looks_like_hex_color(s: &str) -> bool {
+    let t = s.trim();
+    let hex = t
+        .strip_prefix('#')
+        .or_else(|| t.strip_prefix("0x"))
+        .or_else(|| t.strip_prefix("0X"));
+    match hex {
+        Some(h) => !h.is_empty() && h.len() <= 8 && h.bytes().all(|b| b.is_ascii_hexdigit()),
+        None => t.parse::<u32>().is_ok(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mirrors_post_shaders_and_synthesizes_end_of_frame_with_globals() {
+        let mut files_map: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        files_map.insert(
+            "assets/vfx_desert/polytone/post_shaders/desert_mud.json".into(),
+            br#"{"activation_condition":"g.skyType()==1","post_chain":"vfx_desert:desert_mud","expression_uniforms":{"DesertAllowed":"p.biome() == 'minecraft:desert' && p.canSeeSky() ? 1 : 0"}}"#.to_vec(),
+        );
+        files_map.insert(
+            "assets/vfx_lens/polytone/global_expressions/glare_dim.json".into(),
+            br#"{"expression":"(c.fluid() == 'minecraft:water') ? 0.0 : (1.0 - g.rain())"}"#.to_vec(),
+        );
+        files_map.insert(
+            "assets/vfx_lens/polytone/shader_modifiers/post/native_visibility.json".into(),
+            br#"{"GlareDim":"g.value('vfx_lens_glare_dim')"}"#.to_vec(),
+        );
+        files_map.insert(
+            "assets/minecraft/post_effect/end_of_frame.json".into(),
+            br#"{"passes":[{"vertex_shader":"minecraft:core/screenquad","fragment_shader":"vfx_lens:post/native_visibility","output":"minecraft:main"}]}"#.to_vec(),
+        );
+        files_map.insert(
+            "assets/minecraft/shaders/core/sky.fsh".into(),
+            b"#version 330\nlayout(std140) uniform VfxHazeEnabled { float value; } hazeEnabled;\nvoid main(){}".to_vec(),
+        );
+
+        let keys: Vec<String> = files_map.keys().cloned().collect();
+        let overlay = augment_resource_pack(&keys, |p| files_map.get(p).cloned());
+
+        // Desert mud post_shader mirrored to post_chains with p.canSeeSky rewritten
+        let desert_bytes = overlay
+            .get("assets/vfx_desert/polytone/post_chains/desert_mud.json")
+            .expect("desert_mud mirrored");
+        let desert_str = std::str::from_utf8(desert_bytes).unwrap();
+        assert!(desert_str.contains("p.skyLight() >= 15"));
+        assert!(!desert_str.contains("canSeeSky"));
+
+        // end_of_frame synthesized with GlareDim expanded and c.fluid rewritten
+        let eof_bytes = overlay
+            .get("assets/polytone_plus/polytone/post_chains/end_of_frame.json")
+            .expect("end_of_frame synthesized");
+        let eof_str = std::str::from_utf8(eof_bytes).unwrap();
+        assert!(eof_str.contains("minecraft:end_of_frame"));
+        assert!(eof_str.contains("GlareDim"));
+        assert!(eof_str.contains("p.inWater()"));
+        assert!(!eof_str.contains("g.value"));
+
+        // sky.fsh sanitized
+        let sky_bytes = overlay
+            .get("assets/minecraft/shaders/core/sky.fsh")
+            .expect("sky.fsh sanitized");
+        let sky_str = std::str::from_utf8(sky_bytes).unwrap();
+        assert!(!sky_str.contains("uniform VfxHazeEnabled"));
+        assert!(sky_str.contains("const hz_pp_VfxHazeEnabled hazeEnabled"));
+    }
+
+    #[test]
+    fn rewrites_entity_and_petal_expressions_and_fluid_fog() {
+        let mut files_map: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        files_map.insert(
+            "assets/water_splash/polytone/entity_modifiers/boat.json".into(),
+            br#"{"targets":["minecraft:oak_boat"],"emitters":[{"particle":"water_splash:side","chance":"o.inWater() ? 1 : 0"}]}"#.to_vec(),
+        );
+        files_map.insert(
+            "assets/fluid_colormaps/polytone/fluid_modifiers/water.json".into(),
+            br#"{"targets":["minecraft:water"],"fog_colormap":"pack:water_fog","fog_radius":"lerp(0.5, 1.0, g.rain())"}"#.to_vec(),
+        );
+
+        let keys: Vec<String> = files_map.keys().cloned().collect();
+        let overlay = augment_resource_pack(&keys, |p| files_map.get(p).cloned());
+
+        let boat = std::str::from_utf8(
+            overlay
+                .get("assets/water_splash/polytone/entity_modifiers/boat.json")
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(boat.contains("o.fluid() == 'minecraft:water'"));
+        assert!(!boat.contains("o.inWater"));
+
+        let fog = std::str::from_utf8(
+            overlay
+                .get("assets/polytone_plus/polytone/dimension_modifiers/fluid_fog_compat.json")
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(fog.contains("minecraft:visual/water_fog_color"));
+        assert!(fog.contains("minecraft:visual/water_fog_end_distance"));
+    }
+
+    #[test]
+    fn optional_real_pack_smoke_test() {
+        let Ok(dir) = std::env::var("POLYTONE_PLUS_TEST_PACK_DIR") else {
+            return;
+        };
+        let root = std::path::Path::new(&dir);
+        fn collect(base: &std::path::Path, cur: &std::path::Path, out: &mut BTreeMap<String, Vec<u8>>) {
+            let Ok(rd) = std::fs::read_dir(cur) else { return };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    collect(base, &p, out);
+                } else if let Ok(rel) = p.strip_prefix(base) {
+                    let key = rel.to_string_lossy().replace('\\', "/");
+                    if let Ok(bytes) = std::fs::read(&p) {
+                        out.insert(key, bytes);
+                    }
+                }
+            }
+        }
+        // Merge base assets + overlays in pack.mcmeta order (emulating default config values).
+        let mut merged: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        collect(root, &root.join("assets"), &mut merged);
+        let mut overlay_dirs: Vec<String> = Vec::new();
+        if let Ok(meta_str) = std::fs::read_to_string(root.join("pack.mcmeta"))
+            && let Ok(meta) = Json::parse(&meta_str)
+            && let Some(entries) = meta
+                .get("overlays")
+                .and_then(|o| o.get("entries"))
+                .and_then(Json::as_array)
+        {
+            for entry in entries {
+                if let Some(d) = entry.get("directory").and_then(Json::as_str)
+                    && d.starts_with("opt_")
+                    && !d.contains("no_haze")
+                {
+                    overlay_dirs.push(d.to_owned());
+                }
+            }
+        }
+        for d in overlay_dirs {
+            let ov = root.join(&d);
+            collect(&ov, &ov.join("assets"), &mut merged);
+        }
+        let keys: Vec<String> = merged.keys().cloned().collect();
+        let overlay = augment_resource_pack(&keys, |p| merged.get(p).cloned());
+        assert!(
+            overlay.contains_key("assets/polytone_plus/polytone/post_chains/end_of_frame.json"),
+            "end_of_frame post_chain should be synthesized"
+        );
+        assert!(
+            overlay.contains_key("assets/vfx_desert/polytone/post_chains/desert_mud.json"),
+            "desert_mud post_shader should be mirrored"
+        );
+        assert!(
+            overlay.contains_key("assets/minecraft/shaders/core/sky.fsh"),
+            "sky.fsh should be sanitized"
+        );
+        let eof = std::str::from_utf8(
+            &overlay["assets/polytone_plus/polytone/post_chains/end_of_frame.json"],
+        )
+        .unwrap();
+        assert!(!eof.contains("g.value"), "all g.value calls must be expanded: {eof}");
+        assert!(!eof.contains("c.fluid"), "c.fluid must be rewritten: {eof}");
+        assert!(!eof.contains("c.skyLight"), "c.skyLight must be rewritten: {eof}");
+        let eof_json = Json::parse(eof).expect("synthesized end_of_frame must be valid JSON");
+        let uniforms = eof_json
+            .get("expression_uniforms")
+            .and_then(Json::as_object)
+            .expect("expression_uniforms present");
+        for expected in ["GlareDim", "GlareSky", "BloomActivity", "LensFlare", "LensOptions"] {
+            assert!(uniforms.contains_key(expected), "missing uniform {expected}");
+        }
+    }
+}

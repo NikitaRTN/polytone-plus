@@ -1,0 +1,49 @@
+id = "polytone_plus"
+name = "Polytone Plus"
+version = "0.1.0"
+description = "Extends Horizon's built-in Polytone resource-pack support with post_shaders, global_expressions, end_of_frame post effects (lens flare), core shader uniform compatibility, emitter expression compatibility, and block sound_type & map_color modifiers."
+authors = ["NikitaRTN"]
+api = "0.2"
+side = "client"
+capabilities = ["registries"]
+
+[native]
+game = "26.4.1"
+horizon = "a397caeaceaf33013856fcc42e439022effa5edb"
+mixins = "4b21053b491513f3991272cca1898e39889de06c"
+
+[[native.mixin]]
+id = "compose_root_compat"
+target = "horizon_client::game::packs::compose_root"
+kind = "WRAP_OPERATION"
+selector = "packs::resources_with_leaf_overrides"
+ordinal = 0
+require = 1
+helper = "src/mixins/compose_root.rs"
+bindings = [
+  { name = "base_source", ty = "horizon_assets::resource_source::ResourceSource", value = "$arg0" },
+  { name = "enabled", ty = "&[Pack]", value = "$arg1" },
+  { name = "operation", ty = "impl FnOnce(horizon_assets::resource_source::ResourceSource, &[Pack]) -> ::std::io::Result<(horizon_assets::resource_source::ResourceSource, bool)>", value = "$operation" },
+]
+
+[[native.mixin]]
+id = "block_sound_type_override"
+target = "horizon_client::game::native_block_sounds::sound_type_v2"
+kind = "HEAD"
+helper = "src/mixins/sound_type.rs"
+bindings = [
+  { name = "level", ty = "&SoundLevel<'_>", value = "level" },
+  { name = "state", ty = "BlockStateId", value = "state" },
+  { name = "sound", ty = "&mut BlockSoundType", value = "sound" },
+]
+
+[[native.mixin]]
+id = "block_map_color_override"
+target = "horizon_client::game::maps::part_color::Game<'_>::map_color_at"
+kind = "HEAD"
+cancellable = true
+helper = "src/mixins/map_color.rs"
+bindings = [
+  { name = "game", ty = "&mut Game<'_>", value = "&mut *self" },
+  { name = "state", ty = "BlockStateId", value = "state" },
+]
