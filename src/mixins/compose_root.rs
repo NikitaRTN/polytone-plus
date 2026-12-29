@@ -19,7 +19,16 @@ fn compose_root_compat(
             horizon_assets::resource_source::Resource::bytes(bytes),
         );
     }
-    let new_source =
-        horizon_assets::resource_source::ResourceSource::layered(layered, source);
+    // Merge our virtual overlay on top of EVERY existing file in `source` using
+    // Horizon's own `with_runtime_textures`, which retains all vanilla/pack files,
+    // `underlay`, `shadowed`, `unmerged`, and `blocks_underlay`.
+    let new_source = horizon_assets::resource_source::ResourceRoot::new(
+        ::std::path::PathBuf::new(),
+        ::std::path::PathBuf::new(),
+        source,
+    )
+    .with_runtime_textures(layered, ::std::vec::Vec::new())
+    .source()
+    .clone();
     ::core::result::Result::Ok((new_source, overrides_leaves))
 }

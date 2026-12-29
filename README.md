@@ -24,11 +24,11 @@ Horizon already includes native support for many Polytone resource-pack features
 
 ## Building
 
-Pinned to Horizon Nightly `a397cae` (Minecraft `26.4.1`, `horizon-mixins` `4b21053`):
+Pinned to Horizon Nightly `fbf1ec3` (Minecraft `26.4.1`, `horizon-mixins` `4b21053`):
 
 ```sh
 # Install the mod CLI matching the pinned Horizon build
-cargo install --locked --git https://github.com/horizon-rust/horizon --rev a397caeaceaf33013856fcc42e439022effa5edb cargo-horizon-mod
+cargo install --locked --git https://github.com/horizon-rust/horizon --rev fbf1ec3bd1fa6b7749fb4e9c66f58f94a2e6c5b6 cargo-horizon-mod
 
 # Fetch and verify the signed SDK, run tests & lints
 cargo horizon-mod check

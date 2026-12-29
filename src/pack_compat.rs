@@ -134,8 +134,9 @@ where
         );
     }
 
-    // 5. Sanitize unsupported extra Polytone uniform blocks in core shaders that Horizon's
-    //    `core_sky` / `core_models` pipelines cannot bind.
+    // 5. Sanitize unsupported extra Polytone uniform blocks in core shaders (and any
+    //    `#include`d shader headers they pull in) that Horizon's `core_sky` / `core_models`
+    //    pipelines cannot bind.
     for &(shader_path, allow_lighting) in &[
         ("assets/minecraft/shaders/core/sky.vsh", false),
         ("assets/minecraft/shaders/core/sky.fsh", false),
@@ -146,13 +147,14 @@ where
         ("assets/minecraft/shaders/core/item.vsh", true),
         ("assets/minecraft/shaders/core/item.fsh", true),
     ] {
-        if file_set.contains(shader_path)
-            && let Some(bytes) = read(shader_path)
-            && let Ok(text) = String::from_utf8(bytes)
-            && let Some(fixed) = sanitize_core_shader(&text, allow_lighting)
-        {
-            overlay.insert(shader_path.to_owned(), fixed.into_bytes());
-        }
+        sanitize_shader_with_includes(
+            shader_path,
+            allow_lighting,
+            &file_set,
+            &read,
+            &mut overlay,
+            &mut BTreeSet::new(),
+        );
     }
 
     // 6. Adapt `custom_particles`, `entity_modifiers`, `block_modifiers`, `biome_modifiers`,
@@ -199,6 +201,65 @@ where
     augment_fluid_fog_modifiers(files, &globals, &read, &mut overlay);
 
     overlay
+}
+
+fn sanitize_shader_with_includes<F: Fn(&str) -> Option<Vec<u8>>>(
+    shader_path: &str,
+    allow_lighting: bool,
+    file_set: &BTreeSet<&str>,
+    read: &F,
+    overlay: &mut BTreeMap<String, Vec<u8>>,
+    visited: &mut BTreeSet<String>,
+) {
+    if !visited.insert(shader_path.to_owned()) || !file_set.contains(shader_path) {
+        return;
+    }
+    let Some(bytes) = read(shader_path) else {
+        return;
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return;
+    };
+    // Recursively inspect `#include <ns:path>` headers referenced by this shader.
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("#include") {
+            let name = rest
+                .trim()
+                .trim_start_matches(['<', '"'])
+                .trim_end_matches(['>', '"'])
+                .trim();
+            if !name.is_empty() {
+                let (ns, inc_path) = name.split_once(':').unwrap_or(("minecraft", name));
+                let inc_file = format!("assets/{ns}/shaders/include/{inc_path}");
+                // Never touch vanilla's own standard include headers.
+                let is_vanilla_std = ns == "minecraft"
+                    && matches!(
+                        inc_path,
+                        "fog.glsl"
+                            | "dynamictransforms.glsl"
+                            | "projection.glsl"
+                            | "globals.glsl"
+                            | "light.glsl"
+                            | "sample_lightmap.glsl"
+                            | "matrix.glsl"
+                    );
+                if !is_vanilla_std {
+                    sanitize_shader_with_includes(
+                        &inc_file,
+                        allow_lighting,
+                        file_set,
+                        read,
+                        overlay,
+                        visited,
+                    );
+                }
+            }
+        }
+    }
+    if let Some(fixed) = sanitize_core_shader(&text, allow_lighting) {
+        overlay.insert(shader_path.to_owned(), fixed.into_bytes());
+    }
 }
 
 fn is_polytone_kind(relative: &str, kind: &str) -> bool {
@@ -719,6 +780,34 @@ mod tests {
             overlay.contains_key("assets/minecraft/shaders/core/sky.fsh"),
             "sky.fsh should be sanitized"
         );
+        assert!(
+            overlay.contains_key("assets/minecraft/shaders/include/celestial_vfx/opaque.glsl"),
+            "included opaque.glsl with PolyGlobals should be sanitized"
+        );
+        let opaque_glsl = std::str::from_utf8(
+            &overlay["assets/minecraft/shaders/include/celestial_vfx/opaque.glsl"],
+        )
+        .unwrap();
+        assert!(!opaque_glsl.contains("uniform PolyGlobals"));
+
+        // Verify all 5 formerly over-512-token particle expressions now fit under 512 tokens.
+        for (file, check_key) in [
+            ("assets/davidparticles/polytone/custom_particles/lightrays.json", "size"),
+            ("assets/davidparticles/polytone/custom_particles/lightrays_night.json", "size"),
+            ("assets/petals/polytone/custom_particles/pink_petals.json", "ground_y"),
+            ("assets/petals/polytone/custom_particles/wildflowers.json", "ground_y"),
+            ("assets/petals/polytone/custom_particles/leaf_litter.json", "ground_y"),
+        ] {
+            let bytes = overlay.get(file).unwrap_or_else(|| panic!("{file} should be rewritten"));
+            let j = Json::parse(std::str::from_utf8(bytes).unwrap()).unwrap();
+            let expr = if check_key == "size" {
+                j.get("initializer").and_then(|o| o.get("size")).and_then(Json::as_str).unwrap()
+            } else {
+                j.get("initializer").and_then(|o| o.get("customs")).and_then(|o| o.get(check_key)).and_then(Json::as_str).unwrap()
+            };
+            let tokens = crate::expr_rewrite::count_expr_tokens(expr);
+            assert!(tokens <= 500, "{file} {check_key} still has {tokens} tokens");
+        }
         let eof = std::str::from_utf8(
             &overlay["assets/polytone_plus/polytone/post_chains/end_of_frame.json"],
         )

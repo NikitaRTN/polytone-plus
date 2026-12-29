@@ -1,6 +1,6 @@
 id = "polytone_plus"
 name = "Polytone Plus"
-version = "0.1.0"
+version = "0.1.1"
 description = "Extends Horizon's built-in Polytone resource-pack support with post_shaders, global_expressions, end_of_frame post effects (lens flare), core shader uniform compatibility, emitter expression compatibility, and block sound_type & map_color modifiers."
 authors = ["NikitaRTN"]
 api = "0.2"
@@ -9,7 +9,7 @@ capabilities = ["registries"]
 
 [native]
 game = "26.4.1"
-horizon = "a397caeaceaf33013856fcc42e439022effa5edb"
+horizon = "fbf1ec3bd1fa6b7749fb4e9c66f58f94a2e6c5b6"
 mixins = "4b21053b491513f3991272cca1898e39889de06c"
 
 [[native.mixin]]
