@@ -177,6 +177,32 @@ impl BlockModifierTable {
     pub fn is_empty(&self) -> bool {
         self.sound_rules.is_empty() && self.map_color_rules.is_empty()
     }
+
+    /// Resolves a block's sound override directly against this table (without touching global state).
+    pub fn lookup_sound(&self, block_id: &str) -> Option<SoundOverride> {
+        if self.sound_rules.is_empty() {
+            return None;
+        }
+        let normalized = normalize_id(block_id);
+        self.sound_rules
+            .iter()
+            .rev()
+            .find(|rule| rule.targets.matches(&normalized))
+            .map(|rule| rule.sound.clone())
+    }
+
+    /// Resolves a block's `MapColor` ID directly against this table and `palette_rgb`.
+    pub fn lookup_map_color(&self, block_id: &str, palette_rgb: &[u32]) -> Option<u8> {
+        if self.map_color_rules.is_empty() {
+            return None;
+        }
+        let normalized = normalize_id(block_id);
+        self.map_color_rules
+            .iter()
+            .rev()
+            .find(|rule| rule.targets.matches(&normalized))
+            .and_then(|rule| rule.spec.resolve(palette_rgb))
+    }
 }
 
 fn parse_sound_type(val: &Json) -> Option<SoundOverride> {
@@ -416,14 +442,13 @@ mod tests {
             ("assets/p/polytone/block_modifiers/a.json", &low),
             ("assets/p/polytone/block_modifiers/b.json", &high),
         ]);
-        set_active(table);
-        let snd = lookup_sound("minecraft:stone").unwrap();
+        let snd = table.lookup_sound("minecraft:stone").unwrap();
         assert_eq!(snd.break_sound.as_ref(), "minecraft:block.amethyst_block.break");
         assert!((snd.pitch - 1.2).abs() < 1e-6);
 
         // Synthetic test palette: slot 0 = none, slot 1 = red, slot 2 = teal.
         let test_palette = [0x000000, 0xCC2222, 0x10C8A8];
-        assert_eq!(lookup_map_color("minecraft:stone", &test_palette), Some(2));
-        assert_eq!(lookup_map_color("minecraft:dirt", &test_palette), None);
+        assert_eq!(table.lookup_map_color("minecraft:stone", &test_palette), Some(2));
+        assert_eq!(table.lookup_map_color("minecraft:dirt", &test_palette), None);
     }
 }

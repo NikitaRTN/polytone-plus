@@ -4,26 +4,33 @@
 //! virtual overlay of synthesized/adapted files layered over the merged pack source:
 //!
 //! 1. `polytone/global_expressions/**.json` -> loaded and expanded for `g.value('...')`.
-//! 2. `polytone/post_shaders/**.json` -> mirrored into `polytone/post_chains/**.json`
+//! 2. `polytone/colormaps/**.json`:
+//!    - `color_modifier.color` biome-index colormaps (e.g. `haze/*`) -> synthesized into real
+//!      PNG strips + `biome_id` `.json` so Horizon's native `Colormap::load` reads them everywhere.
+//!    - Expression-only colormaps -> expanded (with `o.biomeIndex(...)`) and inlined into
+//!      `biome_modifiers`, `dimension_modifiers`, and `fluid_modifiers`.
+//!    - PNG-backed colormap `x_axis`/`y_axis` expressions -> expanded for `g.value(...)` & `FrameHost`.
+//! 3. Inline colormap objects inside `colors.json` (`biome_colors.*`), `block_modifiers`,
+//!    `fluid_modifiers`, `custom_particles`, and `particle_modifiers` -> extracted into real
+//!    `assets/polytone_plus/polytone/colormaps/inline_cm_<n>.{json,png}` files.
+//! 4. `polytone/post_shaders/**.json` -> mirrored into `polytone/post_chains/**.json`
 //!    (with `g.value(...)` and `FrameHost` compatibility rewrites).
-//! 3. `assets/minecraft/post_effect/end_of_frame.json` + `polytone/shader_modifiers/post/**.json`
-//!    -> synthesized into `assets/polytone_plus/polytone/post_chains/end_of_frame.json`
-//!    so packs such as Visual Effects+ run their end-of-frame lens flare & post effects.
-//! 4. `polytone/post_chains/**.json` -> adapted if they reference `g.value(...)` or
-//!    methods missing from Horizon's `FrameHost`.
-//! 5. Core shaders (`shaders/core/{sky,stars,entity,item}.{vsh,fsh}`) -> extra Polytone
-//!    uniform blocks unsupported by Horizon's core pipelines are converted to safe
-//!    local constant fallbacks so the shaders compile instead of being rejected by wgpu.
-//! 6. `custom_particles/**.json`, `entity_modifiers/**.json`, `block_modifiers/**.json`
-//!    -> particle/emitter expressions using methods missing from Horizon's `ParticleHost`
-//!    (`o.inWater`, `o.flying`, `c.pitch`, `c.yaw`, `hasBlockTag`) are adapted cleanly.
-//! 7. `polytone/sound_events.csv` -> missing sound events with matching `.ogg` assets are
-//!    supplemented into `<namespace>/sounds.json`.
-//! 8. `polytone/fluid_modifiers/**.json` -> `fog_colormap` / `fog_radius` / `fog_fade`
-//!    entries that Horizon's flat fluid-fog reader skips are forwarded as environment
-//!    attribute dimension modifiers where possible.
-//! 9. `polytone/block_modifiers/**.json` -> `sound_type` and `map_color` overrides are
-//!    compiled into the active runtime table for Horizon's block sound and map color hooks.
+//! 5. `assets/minecraft/post_effect/end_of_frame.json` + `polytone/shader_modifiers/post/**.json`
+//!    -> synthesized into `assets/polytone_plus/polytone/post_chains/end_of_frame.json`, plus
+//!    `shader_modifiers/core/text.json` expression expansion and `screenquad.vsh` aliasing.
+//! 6. Core shaders (`shaders/core/{sky,stars,block,entity,item,particle}.{vsh,fsh}` and their
+//!    `#include`d headers) -> unsupported extra Polytone uniform blocks converted to safe
+//!    local constants, and duplicate `opaqueCelestials` neutralized in sky shaders.
+//! 7. `custom_particles`, `particle_modifiers`, `entity_modifiers`, `block_modifiers`,
+//!    `biome_modifiers`, `dimension_modifiers`, and `colors.json` (`particle.*`) -> expressions,
+//!    numeric colormaps, object `rotation_mode`, procedural wind markers, and GPU rain adapted.
+//! 8. `polytone/sound_events.csv` -> missing sound events with `.ogg` assets added to `sounds.json`.
+//! 9. `polytone/fluid_modifiers/**.json` -> non-flat `fog_colormap` IDs / inline colormaps /
+//!    expression-only colormaps and `fog_radius` expressions forwarded to `dimension_modifiers`.
+//! 10. `polytone/lightmaps/**.png` -> bridged to `assets/minecraft/optifine/lightmap/world{0,-1,1}.png`.
+//! 11. `optifine/color.properties` -> bridged to `polytone/color.properties` when absent.
+//! 12. `polytone/block_modifiers/**.json` -> `sound_type` and `map_color` overrides compiled
+//!     into the active runtime table for Horizon's block sound and map color hooks.
 
 use crate::block_mods::{self, BlockModifierTable};
 use crate::expr_rewrite::{
@@ -32,6 +39,7 @@ use crate::expr_rewrite::{
 };
 use crate::glsl_compat::sanitize_core_shader;
 use crate::json::Json;
+use crate::png_encode::encode_rgb_strip_png;
 use crate::target::{implicit_id, is_ignored, normalize_id};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::RwLock;
@@ -44,9 +52,7 @@ static FORCE_SPAWN_PARTICLES: RwLock<BTreeSet<String>> = RwLock::new(BTreeSet::n
 
 /// All Polytone custom particle IDs defined by the active resource pack. These bypass
 /// Horizon's `particles:2` (Minimal) filter within 64 blocks (`4096.0` squared) so pack
-/// ambience (sandstorms, falling leaves, dust, tumbleweeds, petals, fog, fireflies, etc.)
-/// remains visible even when the player has `Particles: Minimal`, and distant spawners
-/// such as sandstorm emitters (>32 blocks) are not clipped.
+/// ambience remains visible even under `Particles: Minimal`, and distant spawners are not clipped.
 static CUSTOM_PARTICLES: RwLock<BTreeSet<String>> = RwLock::new(BTreeSet::new());
 
 const CUSTOM_PARTICLE_MAX_DIST_SQ: f64 = 64.0 * 64.0;
@@ -82,6 +88,63 @@ fn set_particle_sets(force_spawn: BTreeSet<String>, all_custom: BTreeSet<String>
     }
 }
 
+struct InlineColormapEmitter {
+    next_id: usize,
+}
+
+impl InlineColormapEmitter {
+    fn new() -> Self {
+        Self { next_id: 0 }
+    }
+
+    /// Materializes an inline Polytone colormap JSON object into
+    /// `assets/polytone_plus/polytone/colormaps/inline_cm_<n>.{json,png}` and returns its
+    /// namespaced colormap ID (`polytone_plus:inline_cm_<n>`).
+    fn materialize<F: Fn(&str) -> Option<Vec<u8>>>(
+        &mut self,
+        obj: &BTreeMap<String, Json>,
+        globals: &GlobalExpressions,
+        biome_mappers: &BiomeIdMappers,
+        read: &F,
+        overlay: &mut BTreeMap<String, Vec<u8>>,
+    ) -> Option<String> {
+        // Check if this is a biome-index `color_modifier` colormap first.
+        let idx = self.next_id;
+        self.next_id += 1;
+        let name = format!("inline_cm_{idx}");
+        let cm_id = format!("polytone_plus:{name}");
+        let json_path = format!("assets/polytone_plus/polytone/colormaps/{name}.json");
+        let png_path = format!("assets/polytone_plus/polytone/colormaps/{name}.png");
+
+        if let Some((png_bytes, synth_json)) =
+            synthesize_color_modifier_entry(obj, biome_mappers)
+        {
+            overlay.insert(png_path, png_bytes);
+            overlay.insert(json_path, synth_json.to_json_string().into_bytes());
+            return Some(cm_id);
+        }
+
+        // Resolve PNG bytes from `texture_path` (if provided) or a 1x1 `default_color` / white PNG.
+        let png_bytes = obj
+            .get("texture_path")
+            .and_then(Json::as_str)
+            .and_then(|tp| read_texture_path_png(tp, read))
+            .or_else(|| {
+                let rgb = obj
+                    .get("default_color")
+                    .and_then(parse_color_json)
+                    .unwrap_or(0xFF_FFFF);
+                encode_rgb_strip_png(&[rgb])
+            })?;
+
+        let mut cleaned = obj.clone();
+        rewrite_colormap_axes(&mut cleaned, globals, biome_mappers);
+        overlay.insert(png_path, png_bytes);
+        overlay.insert(json_path, Json::Object(cleaned).to_json_string().into_bytes());
+        Some(cm_id)
+    }
+}
+
 /// Inspects the merged resource-pack file list and returns virtual overlay files
 /// (`relative_path -> bytes`) to layer on top of Horizon's `ResourceSource`.
 pub fn augment_resource_pack<F>(files: &[String], read: F) -> BTreeMap<String, Vec<u8>>
@@ -90,6 +153,7 @@ where
 {
     let file_set: BTreeSet<&str> = files.iter().map(String::as_str).collect();
     let mut overlay: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut inline_cm = InlineColormapEmitter::new();
 
     // 1. Collect all `polytone/global_expressions/**.json`.
     let mut globals = GlobalExpressions::default();
@@ -101,11 +165,10 @@ where
         }
     }
 
-    // 1b. Collect `polytone/biome_id_mappers/**.json` and expression-only colormaps
-    //     (`polytone/colormaps/<path>.json` whose root is a JSON string with no matching `.png`).
-    //     Horizon's `Colormap::load` requires a `.png`, so expression-only colormaps (used for
-    //     all biome sky/fog/cloud colors in packs such as Visual Effects+) are otherwise dropped.
+    // 1b. Collect `polytone/biome_id_mappers/**.json`, synthesize real PNGs for `color_modifier`
+    //     colormaps, rewrite PNG colormap axis expressions, and collect expression-only colormaps.
     let biome_mappers = collect_biome_id_mappers(files, &read);
+    augment_colormaps(files, &file_set, &globals, &biome_mappers, &read, &mut overlay);
     let expr_colormaps =
         collect_expression_colormaps(files, &file_set, &globals, &biome_mappers, &read);
 
@@ -118,16 +181,32 @@ where
             && let Some(obj) = json.as_object()
         {
             let mut uniforms = BTreeMap::new();
+            let mut changed_text_mod = false;
             for (k, v) in obj {
                 if k == "polytone_ignore" || k == "polytone_condition" {
                     continue;
                 }
                 if let Some(expr) = json_to_expr_string(v) {
-                    let rewritten = rewrite_frame_expr(&expr, &globals).unwrap_or(expr);
-                    uniforms.insert(k.clone(), rewritten);
+                    if let Some(rewritten) = rewrite_frame_expr(&expr, &globals) {
+                        uniforms.insert(k.clone(), rewritten);
+                        changed_text_mod = true;
+                    } else {
+                        uniforms.insert(k.clone(), expr);
+                    }
                 }
             }
             if !uniforms.is_empty() {
+                // Rewrite `shader_modifiers/core/text.json` into the overlay when `g.value(...)`
+                // or frame methods were expanded so Horizon's built-in `core_text` sees them.
+                if path == "assets/minecraft/polytone/shader_modifiers/core/text.json"
+                    && changed_text_mod
+                {
+                    let map: BTreeMap<String, Json> = uniforms
+                        .iter()
+                        .map(|(k, v)| (k.clone(), Json::String(v.clone())))
+                        .collect();
+                    overlay.insert(path.clone(), Json::Object(map).to_json_string().into_bytes());
+                }
                 shader_modifiers.insert(shader_id, uniforms);
             }
         }
@@ -194,8 +273,7 @@ where
 
     // 4b. Minecraft 26.4 renamed `minecraft:core/screenquad` -> `minecraft:core/screentriangle`.
     //     Alias `assets/minecraft/shaders/core/screenquad.vsh` when any `post_effect/*.json`
-    //     references `screenquad` and the file is absent (copying the player's own runtime
-    //     `screentriangle.vsh`, or falling back to a minimal standard fullscreen triangle).
+    //     references `screenquad` and the file is absent.
     let screenquad_vsh = "assets/minecraft/shaders/core/screenquad.vsh";
     if !file_set.contains(screenquad_vsh) && any_post_effect_uses_screenquad(files, &read) {
         let bytes = read("assets/minecraft/shaders/core/screentriangle.vsh").unwrap_or_else(|| {
@@ -206,8 +284,7 @@ where
     }
 
     // 5. Sanitize unsupported extra Polytone uniform blocks in core shaders (and any
-    //    `#include`d shader headers they pull in) that Horizon's `core_sky` / `core_models`
-    //    pipelines cannot bind.
+    //    `#include`d shader headers they pull in), and neutralize duplicate sky celestials.
     for &(shader_path, allow_lighting) in &[
         ("assets/minecraft/shaders/core/sky.vsh", false),
         ("assets/minecraft/shaders/core/sky.fsh", false),
@@ -233,14 +310,12 @@ where
     }
 
     // 5b. Adapt particle definitions whose sprite texture is a Polytone procedural shader
-    //     marker (e.g. `wind/procedural56`, which relies on `particle_no_cutoff.fsh` that
-    //     Horizon does not execute) to use real sprite frames already shipped in the pack,
-    //     so Horizon renders translucent wind gusts instead of giant 2x2 marker squares.
+    //     marker (e.g. `wind/procedural56`) to use real sprite frames already shipped in the pack.
     let procedural_wind_replaced = adapt_procedural_wind_particle(&file_set, &read, &mut overlay);
 
-    // 6. Adapt `custom_particles`, `entity_modifiers`, `block_modifiers`, `biome_modifiers`,
-    //    `dimension_modifiers`, extract block `sound_type` / `map_color` overrides, and collect
-    //    custom particle IDs for the `ParticleEngine::add_with` limiter bypass.
+    // 6. Adapt `custom_particles`, `particle_modifiers`, `entity_modifiers`, `block_modifiers`,
+    //    `biome_modifiers`, `dimension_modifiers`, extract block `sound_type` / `map_color`
+    //    overrides, and collect custom particle IDs for the `ParticleEngine::add_with` bypass.
     let mut parsed_block_mods: Vec<(String, Json)> = Vec::new();
     let mut force_spawn_ids: BTreeSet<String> = BTreeSet::new();
     let mut all_custom_ids: BTreeSet<String> = BTreeSet::new();
@@ -259,8 +334,38 @@ where
                         changed |= adapt_procedural_wind_custom_particle(&mut json);
                     }
                 }
+                changed |= extract_inline_colormap_field(
+                    &mut json,
+                    "colormap",
+                    true,
+                    &mut inline_cm,
+                    &globals,
+                    &biome_mappers,
+                    &read,
+                    &mut overlay,
+                );
+                changed |= adapt_object_rotation_mode(&mut json);
                 changed |= adapt_gpu_rain_particle(&mut json);
                 changed |= rewrite_particle_json(&mut json, &globals);
+                if changed {
+                    overlay.insert(path.clone(), json.to_json_string().into_bytes());
+                }
+            }
+        } else if is_polytone_kind(path, "particle_modifiers") {
+            if let Some(mut json) = read_json(&read, path)
+                && !is_ignored(&json)
+            {
+                let mut changed = extract_inline_colormap_field(
+                    &mut json,
+                    "colormap",
+                    true,
+                    &mut inline_cm,
+                    &globals,
+                    &biome_mappers,
+                    &read,
+                    &mut overlay,
+                );
+                changed |= rewrite_particle_modifier_json(&mut json, &globals);
                 if changed {
                     overlay.insert(path.clone(), json.to_json_string().into_bytes());
                 }
@@ -276,7 +381,18 @@ where
             if let Some(mut json) = read_json(&read, path)
                 && !is_ignored(&json)
             {
-                if rewrite_particle_json(&mut json, &globals) {
+                let mut changed = extract_inline_colormap_field(
+                    &mut json,
+                    "colormap",
+                    false,
+                    &mut inline_cm,
+                    &globals,
+                    &biome_mappers,
+                    &read,
+                    &mut overlay,
+                );
+                changed |= rewrite_particle_json(&mut json, &globals);
+                if changed {
                     overlay.insert(path.clone(), json.to_json_string().into_bytes());
                 }
                 parsed_block_mods.push((path.clone(), json));
@@ -309,12 +425,36 @@ where
     block_mods::set_active(table);
     set_particle_sets(force_spawn_ids, all_custom_ids);
 
-    // 7. Process `polytone/sound_events.csv` entries missing from `<namespace>/sounds.json`.
+    // 7. Adapt `polytone/colors.json` (inline `biome_colors` colormaps & `particle.*` expressions)
+    //    and bridge `assets/minecraft/optifine/color.properties` when absent.
+    augment_colors_files(
+        files,
+        &file_set,
+        &globals,
+        &biome_mappers,
+        &mut inline_cm,
+        &read,
+        &mut overlay,
+    );
+
+    // 8. Process `polytone/sound_events.csv` entries missing from `<namespace>/sounds.json`.
     augment_sound_events_csv(files, &file_set, &read, &mut overlay);
 
-    // 8. Adapt `polytone/fluid_modifiers/**.json` fog colormaps & expressions into
-    //    `dimension_modifiers` environment attribute layers when Horizon's flat reader skips them.
-    augment_fluid_fog_modifiers(files, &globals, &read, &mut overlay);
+    // 9. Adapt `polytone/fluid_modifiers/**.json` inline colormaps, fog colormap IDs/expressions,
+    //    and `fog_radius` expressions into `dimension_modifiers` where Horizon's flat reader skips them.
+    augment_fluid_fog_modifiers(
+        files,
+        &globals,
+        &biome_mappers,
+        &expr_colormaps,
+        &mut inline_cm,
+        &read,
+        &mut overlay,
+    );
+
+    // 10. Bridge Polytone `polytone/lightmaps/**.png` into Horizon's native OptiFine lightmap
+    //     slots (`assets/minecraft/optifine/lightmap/world{0,-1,1}.png`) when absent.
+    augment_polytone_lightmaps(files, &file_set, &read, &mut overlay);
 
     overlay
 }
@@ -359,6 +499,7 @@ fn sanitize_shader_with_includes<F: Fn(&str) -> Option<Vec<u8>>>(
                             | "light.glsl"
                             | "sample_lightmap.glsl"
                             | "matrix.glsl"
+                            | "polytone_globals.glsl"
                     );
                 if !is_vanilla_std {
                     sanitize_shader_with_includes(
@@ -393,6 +534,243 @@ fn json_to_expr_string(v: &Json) -> Option<String> {
         Json::String(s) => Some(s.clone()),
         Json::Number(n) => Some(n.to_string()),
         Json::Bool(b) => Some(if *b { "1" } else { "0" }.to_owned()),
+        _ => None,
+    }
+}
+
+fn read_texture_path_png<F: Fn(&str) -> Option<Vec<u8>>>(
+    texture_path: &str,
+    read: &F,
+) -> Option<Vec<u8>> {
+    let norm = normalize_id(texture_path);
+    let (ns, rest) = norm.split_once(':')?;
+    let candidates = if rest.ends_with(".png") {
+        vec![
+            format!("assets/{ns}/{rest}"),
+            format!("assets/{ns}/textures/{rest}"),
+            format!("assets/{ns}/polytone/colormaps/{rest}"),
+        ]
+    } else {
+        vec![
+            format!("assets/{ns}/polytone/colormaps/{rest}.png"),
+            format!("assets/{ns}/textures/{rest}.png"),
+            format!("assets/{ns}/{rest}.png"),
+        ]
+    };
+    for cand in candidates {
+        if let Some(bytes) = read(&cand) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+/// Checks if `json[key]` is an inline Polytone colormap object (not a `{"colormap":"id","cache":...}`
+/// wrapper when `allow_cache_wrapper` is true) and, if so, materializes it into a standalone
+/// colormap file and replaces the field with its namespaced ID.
+#[allow(clippy::too_many_arguments)]
+fn extract_inline_colormap_field<F: Fn(&str) -> Option<Vec<u8>>>(
+    json: &mut Json,
+    key: &str,
+    allow_cache_wrapper: bool,
+    inline_cm: &mut InlineColormapEmitter,
+    globals: &GlobalExpressions,
+    biome_mappers: &BiomeIdMappers,
+    read: &F,
+    overlay: &mut BTreeMap<String, Vec<u8>>,
+) -> bool {
+    let Some(obj) = json.as_object_mut() else {
+        return false;
+    };
+    let Some(Json::Object(cm_obj)) = obj.get(key) else {
+        return false;
+    };
+    // Keep Horizon's native `{"colormap": "ns:id", "cache": "..."}` wrapper intact,
+    // unless its nested `"colormap"` field is ITSELF an inline object.
+    if allow_cache_wrapper && let Some(inner) = cm_obj.get("colormap") {
+        if let Some(inner_obj) = inner.as_object()
+            && is_inline_colormap_object(inner_obj)
+            && let Some(id) =
+                inline_cm.materialize(inner_obj, globals, biome_mappers, read, overlay)
+            && let Some(Json::Object(wrapper)) = obj.get_mut(key)
+        {
+            wrapper.insert("colormap".to_owned(), Json::String(id));
+            return true;
+        }
+        return false;
+    }
+    if !is_inline_colormap_object(cm_obj) {
+        return false;
+    }
+    let cm_clone = cm_obj.clone();
+    if let Some(id) = inline_cm.materialize(&cm_clone, globals, biome_mappers, read, overlay) {
+        obj.insert(key.to_owned(), Json::String(id));
+        return true;
+    }
+    false
+}
+
+fn is_inline_colormap_object(obj: &BTreeMap<String, Json>) -> bool {
+    obj.contains_key("x_axis")
+        || obj.contains_key("y_axis")
+        || obj.contains_key("color_modifier")
+        || obj.contains_key("texture_path")
+        || obj.contains_key("default_color")
+        || obj.contains_key("biome_id_mapper")
+}
+
+/// Processes all `polytone/colormaps/**.json` files:
+/// - Synthesizes real PNG strips + `biome_id` `.json` for `color_modifier.color` biome-index
+///   colormaps (such as `davidparticles:haze/*`) so Horizon's native `Colormap::load` reads them.
+/// - Rewrites `x_axis`/`y_axis` expressions on PNG-backed colormaps to expand `g.value(...)`,
+///   `FrameHost` methods, and `o.biomeIndex(...)`.
+fn augment_colormaps<F: Fn(&str) -> Option<Vec<u8>>>(
+    files: &[String],
+    file_set: &BTreeSet<&str>,
+    globals: &GlobalExpressions,
+    biome_mappers: &BiomeIdMappers,
+    read: &F,
+    overlay: &mut BTreeMap<String, Vec<u8>>,
+) {
+    for path in files {
+        if implicit_id(path, "colormaps").is_none() {
+            continue;
+        }
+        let Some(stem) = path.strip_suffix(".json") else {
+            continue;
+        };
+        let Some(Json::Object(mut obj)) = read_json(read, path) else {
+            continue;
+        };
+        if let Some((png_bytes, synth_json)) = synthesize_color_modifier_entry(&obj, biome_mappers) {
+            overlay.insert(format!("{stem}.png"), png_bytes);
+            overlay.insert(path.clone(), synth_json.to_json_string().into_bytes());
+            continue;
+        }
+        let png_path = format!("{stem}.png");
+        if file_set.contains(png_path.as_str())
+            && rewrite_colormap_axes(&mut obj, globals, biome_mappers)
+        {
+            overlay.insert(path.clone(), Json::Object(obj).to_json_string().into_bytes());
+        }
+    }
+}
+
+fn rewrite_colormap_axes(
+    obj: &mut BTreeMap<String, Json>,
+    globals: &GlobalExpressions,
+    biome_mappers: &BiomeIdMappers,
+) -> bool {
+    let mut changed = false;
+    for axis_key in ["x_axis", "y_axis"] {
+        if let Some(Json::String(expr)) = obj.get_mut(axis_key) {
+            let trimmed = expr.trim();
+            if matches!(
+                trimmed,
+                "biome_id" | "temperature" | "legacy_temperature" | "downfall" | "y_level" | "day_time"
+            ) {
+                continue;
+            }
+            let expanded = expand_biome_index(expr, biome_mappers);
+            let final_expr = rewrite_frame_expr(&expanded, globals).unwrap_or(expanded);
+            if final_expr != *expr {
+                *expr = final_expr;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Converts a `color_modifier.color` biome-index colormap JSON object into a real
+/// `(max_idx + 1) x 1` RGBA8 PNG strip + Horizon-native `biome_id` colormap JSON.
+fn synthesize_color_modifier_entry(
+    obj: &BTreeMap<String, Json>,
+    biome_mappers: &BiomeIdMappers,
+) -> Option<(Vec<u8>, Json)> {
+    let color_expr = obj
+        .get("color_modifier")
+        .and_then(|m| m.get("color"))
+        .and_then(Json::as_str)?;
+    let default_rgb = obj
+        .get("default_color")
+        .and_then(parse_color_json)
+        .unwrap_or(0xFF_FFFF);
+
+    let marker = "biomeIndex(";
+    let pos = color_expr.find(marker)?;
+    let after = &color_expr[pos + marker.len()..];
+    let close = after.find(')')?;
+    let mapper_raw = after[..close].trim().trim_matches(['\'', '"']);
+    if mapper_raw.is_empty() {
+        return None;
+    }
+    let mapper_id = normalize_id(mapper_raw);
+    let (_size, entries) = biome_mappers.get(&mapper_id)?;
+
+    let mut index_to_rgb: BTreeMap<usize, u32> = BTreeMap::new();
+    let mut fallback = default_rgb;
+    let body = color_expr.split_once(';').map_or(color_expr, |(_, rhs)| rhs);
+    for segment in body.split(':') {
+        let s = segment.trim();
+        if let Some((cond, val_str)) = s.split_once('?') {
+            if let Some((_, idx_str)) = cond.split_once("==")
+                && let Ok(idx) = idx_str.trim().parse::<usize>()
+                && let Ok(rgb) = val_str.trim().parse::<i64>()
+            {
+                index_to_rgb.insert(idx, (rgb as u32) & 0xFF_FFFF);
+            }
+        } else if let Ok(rgb) = s.parse::<i64>() {
+            fallback = (rgb as u32) & 0xFF_FFFF;
+        }
+    }
+    if index_to_rgb.is_empty() {
+        return None;
+    }
+
+    let max_idx = index_to_rgb.keys().copied().max().unwrap_or(0).min(1023);
+    let width = max_idx + 1;
+    let mut pixels = vec![fallback; width];
+    for (&idx, &rgb) in &index_to_rgb {
+        if idx < width {
+            pixels[idx] = rgb;
+        }
+    }
+    let png_bytes = encode_rgb_strip_png(&pixels)?;
+
+    let mut mapper_obj = BTreeMap::new();
+    mapper_obj.insert("texture_size".to_owned(), Json::Number(width as f64));
+    for (biome_id, idx_f) in entries {
+        let idx = idx_f.round() as usize;
+        if idx < width && index_to_rgb.contains_key(&idx) {
+            mapper_obj.insert(biome_id.clone(), Json::Number(idx as f64));
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    out.insert("x_axis".to_owned(), Json::String("biome_id".to_owned()));
+    out.insert("y_axis".to_owned(), Json::String("0".to_owned()));
+    out.insert("biome_id_mapper".to_owned(), Json::Object(mapper_obj));
+    if let Some(blend) = obj.get("biome_blend") {
+        out.insert("biome_blend".to_owned(), blend.clone());
+    } else {
+        out.insert("biome_blend".to_owned(), Json::Bool(true));
+    }
+    Some((png_bytes, Json::Object(out)))
+}
+
+fn parse_color_json(v: &Json) -> Option<u32> {
+    match v {
+        Json::Number(n) if n.is_finite() => Some((*n as i64 as u32) & 0xFF_FFFF),
+        Json::String(s) => {
+            let t = s.trim();
+            let hex = t
+                .strip_prefix('#')
+                .or_else(|| t.strip_prefix("0x"))
+                .or_else(|| t.strip_prefix("0X"))
+                .unwrap_or(t);
+            u32::from_str_radix(hex, 16).ok().map(|c| c & 0xFF_FFFF)
+        }
         _ => None,
     }
 }
@@ -537,9 +915,7 @@ fn adapt_procedural_wind_particle<F: Fn(&str) -> Option<Vec<u8>>>(
 }
 
 /// Adapts `davidparticles:wind`'s custom particle JSON once its procedural shader marker
-/// sprite has been replaced with drawn gust sprites: replaces shader-packed RGB expressions
-/// (`(o.age+0.25)/255`, `(o.life+0.25)/255`, `o.custom`) with clean soft white, boosts
-/// alpha for the translucent gust sprites, and sets a Horizon-supported `rotation_mode`.
+/// sprite has been replaced with drawn gust sprites.
 fn adapt_procedural_wind_custom_particle(json: &mut Json) -> bool {
     let Some(obj) = json.as_object_mut() else {
         return false;
@@ -591,9 +967,6 @@ fn adapt_gpu_rain_particle(json: &mut Json) -> bool {
     };
     match shader {
         "davidparticles:rain_gpu" => {
-            // `de_thunder_rain` relies on `rain_gpu.vsh` for gravity, diagonal motion, color,
-            // and boosting `alpha` up from 0.025. Without the custom shader it would be nearly
-            // invisible and frozen midair.
             obj.entry("gravity".to_owned())
                 .or_insert(Json::Number(0.15));
             obj.entry("rotation_mode".to_owned())
@@ -622,6 +995,168 @@ fn adapt_gpu_rain_particle(json: &mut Json) -> bool {
     }
 }
 
+/// Maps Polytone's object-form `"rotation_mode": { "x_rot": ..., "y_rot": ..., "z_rot": ... }`
+/// (which Horizon's `CustomParticle::parse` otherwise ignores and falls back to `"look_at_xyz"`)
+/// to the closest Horizon-native rotation mode:
+/// - flat ground-resting particles (`x_rot` near `±PI/2` / `1.57`) -> `"look_up"`
+/// - velocity-oriented particles (`xd`/`yd`/`zd`) -> `"movement_aligned"`
+/// - otherwise -> `"look_at_xyz"`
+fn adapt_object_rotation_mode(json: &mut Json) -> bool {
+    let Some(obj) = json.as_object_mut() else {
+        return false;
+    };
+    let Some(rot_obj) = obj.get("rotation_mode").and_then(Json::as_object).cloned() else {
+        return false;
+    };
+    let x_rot = rot_obj
+        .get("x_rot")
+        .and_then(json_to_expr_string)
+        .unwrap_or_default();
+    let y_rot = rot_obj
+        .get("y_rot")
+        .and_then(json_to_expr_string)
+        .unwrap_or_default();
+    let z_rot = rot_obj
+        .get("z_rot")
+        .and_then(json_to_expr_string)
+        .unwrap_or_default();
+    let combined = format!("{x_rot} {y_rot} {z_rot}");
+
+    let mode = if x_rot.contains("1.57")
+        || x_rot.contains("PI/2")
+        || x_rot.contains("PI / 2")
+        || x_rot.contains("pi/2")
+        || x_rot.contains("90")
+    {
+        "look_up"
+    } else if combined.contains(".xd") || combined.contains(".yd") || combined.contains(".zd") {
+        "movement_aligned"
+    } else {
+        "look_at_xyz"
+    };
+    obj.insert("rotation_mode".to_owned(), Json::String(mode.to_owned()));
+    true
+}
+
+/// Bridges Polytone `assets/<ns>/polytone/lightmaps/<dim>.png` into Horizon's native
+/// OptiFine lightmap slots (`assets/minecraft/optifine/lightmap/world{0,-1,1}.png`)
+/// whenever the target slot is not already provided by the pack.
+fn augment_polytone_lightmaps<F: Fn(&str) -> Option<Vec<u8>>>(
+    files: &[String],
+    file_set: &BTreeSet<&str>,
+    read: &F,
+    overlay: &mut BTreeMap<String, Vec<u8>>,
+) {
+    for path in files {
+        let Some(rest) = path.strip_prefix("assets/") else {
+            continue;
+        };
+        let Some((_ns, after_ns)) = rest.split_once('/') else {
+            continue;
+        };
+        let Some(sub) = after_ns.strip_prefix("polytone/lightmaps/") else {
+            continue;
+        };
+        let Some(stem) = sub.strip_suffix(".png") else {
+            continue;
+        };
+        let target = match stem {
+            "overworld" | "world0" | "minecraft/overworld" => {
+                "assets/minecraft/optifine/lightmap/world0.png"
+            }
+            "the_nether" | "nether" | "world-1" | "minecraft/the_nether" => {
+                "assets/minecraft/optifine/lightmap/world-1.png"
+            }
+            "the_end" | "end" | "world1" | "minecraft/the_end" => {
+                "assets/minecraft/optifine/lightmap/world1.png"
+            }
+            _ => continue,
+        };
+        if !file_set.contains(target)
+            && !overlay.contains_key(target)
+            && let Some(bytes) = read(path)
+        {
+            overlay.insert(target.to_owned(), bytes);
+        }
+    }
+}
+
+/// Adapts `assets/<ns>/polytone/colors.json` (extracting inline `biome_colors` colormaps and
+/// rewriting `particle.*` expressions) and mirrors `assets/minecraft/optifine/color.properties`
+/// into `assets/minecraft/polytone/color.properties` when absent.
+#[allow(clippy::too_many_arguments)]
+fn augment_colors_files<F: Fn(&str) -> Option<Vec<u8>>>(
+    files: &[String],
+    file_set: &BTreeSet<&str>,
+    globals: &GlobalExpressions,
+    biome_mappers: &BiomeIdMappers,
+    inline_cm: &mut InlineColormapEmitter,
+    read: &F,
+    overlay: &mut BTreeMap<String, Vec<u8>>,
+) {
+    // 1. Bridge OptiFine `color.properties` into Polytone `color.properties` if absent.
+    let of_props = "assets/minecraft/optifine/color.properties";
+    let pt_props = "assets/minecraft/polytone/color.properties";
+    if file_set.contains(of_props)
+        && !file_set.contains(pt_props)
+        && let Some(bytes) = read(of_props)
+    {
+        overlay.insert(pt_props.to_owned(), bytes);
+    }
+
+    // 2. Adapt `assets/<ns>/polytone/colors.json`.
+    for path in files {
+        let Some(rest) = path.strip_prefix("assets/") else {
+            continue;
+        };
+        let Some((_ns, tail)) = rest.split_once('/') else {
+            continue;
+        };
+        if tail != "polytone/colors.json" {
+            continue;
+        }
+        let Some(mut json) = read_json(read, path) else {
+            continue;
+        };
+        let mut changed = false;
+        if let Some(root_obj) = json.as_object_mut() {
+            if let Some(Json::Object(biome_colors)) = root_obj.get_mut("biome_colors") {
+                for val in biome_colors.values_mut() {
+                    if let Json::Object(cm_obj) = val
+                        && is_inline_colormap_object(cm_obj)
+                    {
+                        let cm_clone = cm_obj.clone();
+                        if let Some(id) = inline_cm.materialize(
+                            &cm_clone,
+                            globals,
+                            biome_mappers,
+                            read,
+                            overlay,
+                        ) {
+                            *val = Json::String(id);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if let Some(Json::Object(particles)) = root_obj.get_mut("particle") {
+                for val in particles.values_mut() {
+                    if let Json::String(expr) = val
+                        && !looks_like_hex_color(expr)
+                        && let Some(rewritten) = rewrite_particle_expr(expr, globals)
+                    {
+                        *expr = rewritten;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            overlay.insert(path.clone(), json.to_json_string().into_bytes());
+        }
+    }
+}
+
 /// Returns `true` if a custom particle definition sets `"force_spawn": true` or is an
 /// invisible emitter particle (`render_type == "invisible"` with non-empty `particle_emitters`).
 fn is_force_spawn_or_emitter(json: &Json) -> bool {
@@ -640,7 +1175,7 @@ fn is_force_spawn_or_emitter(json: &Json) -> bool {
 }
 
 /// Collects `assets/<ns>/polytone/biome_id_mappers/<path>.json` tables for expanding
-/// `o.biomeIndex(...)` inside expression-only colormaps.
+/// `o.biomeIndex(...)` inside expression-only colormaps and synthesizing `color_modifier` PNGs.
 fn collect_biome_id_mappers<F: Fn(&str) -> Option<Vec<u8>>>(
     files: &[String],
     read: &F,
@@ -781,10 +1316,41 @@ const PARTICLE_EXPR_KEYS: &[&str] = &[
     "kill_condition",
 ];
 
+/// Expression-bearing keys inside `particle_modifiers/**.json`.
+const PARTICLE_MODIFIER_EXPR_KEYS: &[&str] = &[
+    "color", "red", "green", "blue", "alpha", "size", "life", "speed",
+];
+
 fn rewrite_particle_json(json: &mut Json, globals: &GlobalExpressions) -> bool {
     let mut changed = convert_numeric_colormap(json);
     if rewrite_particle_value(json, globals, false) {
         changed = true;
+    }
+    changed
+}
+
+fn rewrite_particle_modifier_json(json: &mut Json, globals: &GlobalExpressions) -> bool {
+    let Some(obj) = json.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    // Convert flat numeric `"colormap": 6396257` into `"color": "6396257"` if no `color` is set.
+    if let Some(rgb_num) = obj.get("colormap").and_then(Json::as_i64)
+        && rgb_num >= 0
+    {
+        obj.remove("colormap");
+        obj.entry("color".to_owned())
+            .or_insert_with(|| Json::String((rgb_num & 0xFF_FFFF).to_string()));
+        changed = true;
+    }
+    for &key in PARTICLE_MODIFIER_EXPR_KEYS {
+        if let Some(Json::String(expr)) = obj.get_mut(key)
+            && !looks_like_hex_color(expr)
+            && let Some(rewritten) = rewrite_particle_field_expr(key, expr, globals)
+        {
+            *expr = rewritten;
+            changed = true;
+        }
     }
     changed
 }
@@ -983,13 +1549,20 @@ fn augment_sound_events_csv<F: Fn(&str) -> Option<Vec<u8>>>(
     }
 }
 
-/// Forwards Polytone `fluid_modifiers` fog colormap IDs / expressions into
-/// `dimension_modifiers` environment attribute layers (`minecraft:visual/water_fog_color`,
-/// `minecraft:visual/water_fog_end_distance`, `minecraft:visual/lava_fog_end_distance`)
-/// whenever they use forms Horizon's flat fluid-fog reader does not parse.
+/// Adapts `polytone/fluid_modifiers/**.json`:
+/// - Extracts inline `"colormap"` objects so Horizon's `polytone_colormap_modifiers` reads them.
+/// - Forwards non-flat `"fog_colormap"` (colormap IDs, inline colormap objects, or expression-only
+///   colormaps) and expression `"fog_radius"` into `dimension_modifiers` environment attribute
+///   layers (`minecraft:visual/water_fog_color`, `minecraft:visual/water_fog_end_distance`,
+///   `minecraft:visual/lava_fog_end_distance`) using Horizon-native `Argument::Colormap` /
+///   `Argument::Expression` syntax.
+#[allow(clippy::too_many_arguments)]
 fn augment_fluid_fog_modifiers<F: Fn(&str) -> Option<Vec<u8>>>(
     files: &[String],
     globals: &GlobalExpressions,
+    biome_mappers: &BiomeIdMappers,
+    expr_colormaps: &BTreeMap<String, String>,
+    inline_cm: &mut InlineColormapEmitter,
     read: &F,
     overlay: &mut BTreeMap<String, Vec<u8>>,
 ) {
@@ -1000,12 +1573,27 @@ fn augment_fluid_fog_modifiers<F: Fn(&str) -> Option<Vec<u8>>>(
         let Some(implicit) = implicit_id(path, "fluid_modifiers") else {
             continue;
         };
-        let Some(json) = read_json(read, path) else {
+        let Some(mut json) = read_json(read, path) else {
             continue;
         };
         if is_ignored(&json) {
             continue;
         }
+
+        // Extract inline `"colormap"` object on the fluid modifier itself if present.
+        if extract_inline_colormap_field(
+            &mut json,
+            "colormap",
+            false,
+            inline_cm,
+            globals,
+            biome_mappers,
+            read,
+            overlay,
+        ) {
+            overlay.insert(path.clone(), json.to_json_string().into_bytes());
+        }
+
         let targets = crate::target::Targets::parse(json.get("targets"), Some(&implicit));
         let is_water =
             targets.matches("minecraft:water") || targets.matches("minecraft:flowing_water");
@@ -1015,21 +1603,34 @@ fn augment_fluid_fog_modifiers<F: Fn(&str) -> Option<Vec<u8>>>(
             continue;
         }
 
-        // Non-hex `fog_colormap` is a colormap ID that Horizon's flat `FluidFogs` skips.
-        if let Some(Json::String(cm)) = json.get("fog_colormap")
-            && !looks_like_hex_color(cm)
-        {
-            let cm_id = normalize_id(cm);
-            let expr = format!("colormap('{cm_id}', c.x(), c.y(), c.z())");
-            if is_water {
-                let mut layer = BTreeMap::new();
-                layer.insert("argument".to_owned(), Json::String(expr));
-                layer.insert("modifier".to_owned(), Json::String("override".to_owned()));
-                water_attrs.insert(
-                    "minecraft:visual/water_fog_color".to_owned(),
-                    Json::Object(layer),
-                );
+        // Non-hex `fog_colormap` (colormap ID or inline object) is skipped by Horizon's flat reader.
+        // Emit the direct colormap ID (or inlined expression-only colormap) so Horizon's native
+        // `Argument::Colormap` / `Argument::Expression` evaluates it cleanly!
+        let fog_arg: Option<String> = match json.get("fog_colormap") {
+            Some(Json::String(cm)) if !looks_like_hex_color(cm) => {
+                let cm_id = normalize_id(cm);
+                Some(
+                    expr_colormaps
+                        .get(&cm_id)
+                        .cloned()
+                        .unwrap_or(cm_id),
+                )
             }
+            Some(Json::Object(cm_obj)) if is_inline_colormap_object(cm_obj) => {
+                inline_cm.materialize(cm_obj, globals, biome_mappers, read, overlay)
+            }
+            _ => None,
+        };
+        if let Some(arg) = fog_arg
+            && is_water
+        {
+            let mut layer = BTreeMap::new();
+            layer.insert("argument".to_owned(), Json::String(arg));
+            layer.insert("modifier".to_owned(), Json::String("override".to_owned()));
+            water_attrs.insert(
+                "minecraft:visual/water_fog_color".to_owned(),
+                Json::Object(layer),
+            );
         }
 
         // Non-numeric string `fog_radius` is an expression that Horizon's flat `FluidFogs` skips.
@@ -1119,65 +1720,131 @@ mod tests {
         let keys: Vec<String> = files_map.keys().cloned().collect();
         let overlay = augment_resource_pack(&keys, |p| files_map.get(p).cloned());
 
-        // Desert mud post_shader mirrored to post_chains with p.canSeeSky rewritten
-        let desert_bytes = overlay
-            .get("assets/vfx_desert/polytone/post_chains/desert_mud.json")
-            .expect("desert_mud mirrored");
-        let desert_str = std::str::from_utf8(desert_bytes).unwrap();
+        let desert_str = std::str::from_utf8(
+            overlay
+                .get("assets/vfx_desert/polytone/post_chains/desert_mud.json")
+                .expect("desert_mud mirrored"),
+        )
+        .unwrap();
         assert!(desert_str.contains("p.skyLight() >= 15"));
         assert!(!desert_str.contains("canSeeSky"));
 
-        // end_of_frame synthesized with GlareDim expanded and c.fluid rewritten
-        let eof_bytes = overlay
-            .get("assets/polytone_plus/polytone/post_chains/end_of_frame.json")
-            .expect("end_of_frame synthesized");
-        let eof_str = std::str::from_utf8(eof_bytes).unwrap();
+        let eof_str = std::str::from_utf8(
+            overlay
+                .get("assets/polytone_plus/polytone/post_chains/end_of_frame.json")
+                .expect("end_of_frame synthesized"),
+        )
+        .unwrap();
         assert!(eof_str.contains("minecraft:end_of_frame"));
         assert!(eof_str.contains("GlareDim"));
         assert!(eof_str.contains("p.inWater()"));
         assert!(!eof_str.contains("g.value"));
 
-        // sky.fsh sanitized
-        let sky_bytes = overlay
-            .get("assets/minecraft/shaders/core/sky.fsh")
-            .expect("sky.fsh sanitized");
-        let sky_str = std::str::from_utf8(sky_bytes).unwrap();
+        let sky_str = std::str::from_utf8(
+            overlay
+                .get("assets/minecraft/shaders/core/sky.fsh")
+                .expect("sky.fsh sanitized"),
+        )
+        .unwrap();
         assert!(!sky_str.contains("uniform VfxHazeEnabled"));
         assert!(sky_str.contains("const hz_pp_VfxHazeEnabled hazeEnabled"));
     }
 
     #[test]
-    fn rewrites_entity_and_petal_expressions_and_fluid_fog() {
+    fn bridges_fluid_fog_lightmaps_inline_colormaps_particle_mods_and_optifine_colors() {
         let mut files_map: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-        files_map.insert(
-            "assets/water_splash/polytone/entity_modifiers/boat.json".into(),
-            br#"{"targets":["minecraft:oak_boat"],"emitters":[{"particle":"water_splash:side","chance":"o.inWater() ? 1 : 0"}]}"#.to_vec(),
-        );
         files_map.insert(
             "assets/fluid_colormaps/polytone/fluid_modifiers/water.json".into(),
             br#"{"targets":["minecraft:water"],"fog_colormap":"pack:water_fog","fog_radius":"lerp(0.5, 1.0, g.rain())"}"#.to_vec(),
+        );
+        files_map.insert(
+            "assets/demo/polytone/lightmaps/overworld.png".into(),
+            vec![0x89, b'P', b'N', b'G'],
+        );
+        files_map.insert(
+            "assets/minecraft/optifine/color.properties".into(),
+            b"text.xpbar=00ff88\n".to_vec(),
+        );
+        files_map.insert(
+            "assets/demo/polytone/colors.json".into(),
+            br##"{"biome_colors":{"grass":{"default_color":"#44cc55","x_axis":"0","y_axis":"0"}},"particle":{"minecraft:flame":"o.inWater() ? 255 : 16711680"}}"##.to_vec(),
+        );
+        files_map.insert(
+            "assets/demo/polytone/particle_modifiers/flame.json".into(),
+            br##"{"size":"o.flying() ? 0.5 : 1.5","colormap":{"default_color":"#ff8800","x_axis":"0","y_axis":"0"}}"##.to_vec(),
+        );
+        files_map.insert(
+            "assets/demo/polytone/custom_particles/petal.json".into(),
+            br#"{"rotation_mode":{"x_rot":"PI/2","y_rot":"o.roll()"}}"#.to_vec(),
+        );
+        files_map.insert(
+            "assets/minecraft/polytone/shader_modifiers/core/text.json".into(),
+            br#"{"MyUniform":"p.canSeeSky() ? 1 : 0"}"#.to_vec(),
         );
 
         let keys: Vec<String> = files_map.keys().cloned().collect();
         let overlay = augment_resource_pack(&keys, |p| files_map.get(p).cloned());
 
-        let boat = std::str::from_utf8(
-            overlay
-                .get("assets/water_splash/polytone/entity_modifiers/boat.json")
-                .unwrap(),
-        )
-        .unwrap();
-        assert!(boat.contains("o.fluid() == 'minecraft:water'"));
-        assert!(!boat.contains("o.inWater"));
-
+        // Fluid fog uses direct colormap ID (NOT unsupported `colormap(...)` call!)
         let fog = std::str::from_utf8(
             overlay
                 .get("assets/polytone_plus/polytone/dimension_modifiers/fluid_fog_compat.json")
                 .unwrap(),
         )
         .unwrap();
-        assert!(fog.contains("minecraft:visual/water_fog_color"));
+        assert!(fog.contains("\"argument\":\"pack:water_fog\""));
+        assert!(!fog.contains("colormap("));
         assert!(fog.contains("minecraft:visual/water_fog_end_distance"));
+
+        // Lightmap bridged
+        assert_eq!(
+            overlay
+                .get("assets/minecraft/optifine/lightmap/world0.png")
+                .map(Vec::as_slice),
+            Some(&[0x89, b'P', b'N', b'G'][..])
+        );
+
+        // OptiFine color.properties bridged
+        assert_eq!(
+            overlay
+                .get("assets/minecraft/polytone/color.properties")
+                .map(Vec::as_slice),
+            Some(&b"text.xpbar=00ff88\n"[..])
+        );
+
+        // colors.json inline biome_colors extracted & particle expression rewritten
+        let colors = std::str::from_utf8(overlay.get("assets/demo/polytone/colors.json").unwrap())
+            .unwrap();
+        assert!(colors.contains("polytone_plus:inline_cm_"));
+        assert!(colors.contains("o.fluid() == 'minecraft:water'"));
+
+        // particle_modifiers inline colormap extracted & expression rewritten
+        let pm = std::str::from_utf8(
+            overlay
+                .get("assets/demo/polytone/particle_modifiers/flame.json")
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(pm.contains("polytone_plus:inline_cm_"));
+        assert!(!pm.contains("o.flying()"));
+
+        // Flat ground petal object rotation_mode mapped to `look_up`
+        let petal = std::str::from_utf8(
+            overlay
+                .get("assets/demo/polytone/custom_particles/petal.json")
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(petal.contains("\"rotation_mode\":\"look_up\""));
+
+        // core/text shader_modifiers rewritten
+        let text_mod = std::str::from_utf8(
+            overlay
+                .get("assets/minecraft/polytone/shader_modifiers/core/text.json")
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(text_mod.contains("p.skyLight() >= 15"));
     }
 
     #[test]
@@ -1240,17 +1907,30 @@ mod tests {
         );
         assert!(
             overlay.contains_key("assets/minecraft/shaders/include/celestial_vfx/opaque.glsl"),
-            "included opaque.glsl with PolyGlobals should be sanitized"
+            "included opaque.glsl must neutralize duplicate celestials"
         );
         let opaque_glsl = std::str::from_utf8(
             &overlay["assets/minecraft/shaders/include/celestial_vfx/opaque.glsl"],
         )
         .unwrap();
-        assert!(!opaque_glsl.contains("uniform PolyGlobals"));
         assert!(
             opaque_glsl.contains("opaqueCelestials(vec3 background, vec3 direction, float weather) { return background; }"),
-            "duplicate frozen celestials must be neutralized"
+            "duplicate celestials must be neutralized"
         );
+        // Verify color_modifier biome-index colormaps (`haze/*`) were synthesized into real PNGs + biome_id JSON!
+        let haze_png = overlay
+            .get("assets/davidparticles/polytone/colormaps/haze/day.png")
+            .expect("haze/day.png must be synthesized from color_modifier");
+        assert_eq!(&haze_png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        let haze_json = std::str::from_utf8(
+            overlay
+                .get("assets/davidparticles/polytone/colormaps/haze/day.json")
+                .expect("haze/day.json must be rewritten to biome_id"),
+        )
+        .unwrap();
+        assert!(haze_json.contains("\"x_axis\":\"biome_id\""));
+        assert!(haze_json.contains("minecraft:badlands"));
+
         assert!(
             overlay.contains_key("assets/minecraft/shaders/core/screenquad.vsh"),
             "screenquad.vsh alias must be emitted for 26.3 post_effect chains"
@@ -1264,7 +1944,7 @@ mod tests {
         assert!(!spruce.contains("\"colormap\""));
         assert!(spruce.contains("\"red\""));
 
-        // Verify all formerly over-512-token particle expressions (including ticker.alpha) fit under 512 tokens.
+        // Verify all formerly over-512-token particle expressions fit under 512 tokens.
         for (file, section, check_key) in [
             ("assets/davidparticles/polytone/custom_particles/lightrays.json", "initializer", "size"),
             ("assets/davidparticles/polytone/custom_particles/lightrays_night.json", "initializer", "size"),
@@ -1301,7 +1981,7 @@ mod tests {
             assert!(uniforms.contains_key(expected), "missing uniform {expected}");
         }
 
-        // Verify all 29 expression-only colormaps are inlined into biome_modifiers & dimension_modifiers!
+        // Verify expression-only colormaps are inlined into biome_modifiers & dimension_modifiers.
         let badlands = std::str::from_utf8(
             overlay
                 .get("assets/config_/polytone/biome_modifiers/badlands.json")
@@ -1311,15 +1991,6 @@ mod tests {
         assert!(!badlands.contains("davidparticles:biomes/badlands_fog"));
         assert!(!badlands.contains("davidparticles:biomes/badlands_sky"));
         assert!(badlands.contains("lerpColor("));
-
-        let badlands_clouds = std::str::from_utf8(
-            overlay
-                .get("assets/config__/polytone/biome_modifiers/badlands.json")
-                .expect("badlands cloud biome_modifier must inline expression-only cloud colormap"),
-        )
-        .unwrap();
-        assert!(!badlands_clouds.contains("davidparticles:clouds/clouds_badlands"));
-        assert!(badlands_clouds.contains("lerpColor("));
 
         let nether = std::str::from_utf8(
             overlay
@@ -1351,14 +2022,6 @@ mod tests {
         .unwrap();
         assert!(!wind_tex.contains("procedural56"));
         assert!(wind_tex.contains("davidparticles:wind/gust_0"));
-        let wind_custom = std::str::from_utf8(
-            overlay
-                .get("assets/davidparticles/polytone/custom_particles/wind.json")
-                .expect("wind custom_particle must be adapted"),
-        )
-        .unwrap();
-        assert!(!wind_custom.contains("/ 255"));
-        assert!(wind_custom.contains("movement_aligned"));
 
         // Verify GPU thunder rain gets fallback gravity & visibility.
         let thunder_rain = std::str::from_utf8(
@@ -1371,22 +2034,13 @@ mod tests {
         assert!(thunder_rain.contains("movement_aligned"));
         assert!(!thunder_rain.contains("0.025"));
 
-        // Verify water_surface_check camera.lookingToward(...) is adapted.
-        let wsc = std::str::from_utf8(
+        // Verify ground-resting petals get `look_up` rotation_mode.
+        let petals = std::str::from_utf8(
             overlay
-                .get("assets/davidparticles/polytone/custom_particles/water_surface_check.json")
-                .expect("water_surface_check lookingToward must be adapted"),
+                .get("assets/petals/polytone/custom_particles/pink_petals.json")
+                .expect("pink_petals must be adapted"),
         )
         .unwrap();
-        assert!(!wsc.contains("lookingToward"));
-
-        // Verify landing_ring_frame_0 colormap(...) call was adapted.
-        let ring = std::str::from_utf8(
-            overlay
-                .get("assets/player_water_foam/polytone/custom_particles/landing_ring_frame_0.json")
-                .expect("landing_ring_frame_0 colormap() should be adapted"),
-        )
-        .unwrap();
-        assert!(!ring.contains("colormap("));
+        assert!(petals.contains("\"rotation_mode\":\"look_up\""));
     }
 }

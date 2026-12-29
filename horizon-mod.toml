@@ -1,7 +1,7 @@
 id = "polytone_plus"
 name = "Polytone Plus"
-version = "0.1.4"
-description = "Extends Horizon's built-in Polytone resource-pack support with post_shaders, global_expressions, end_of_frame post effects (lens flare), core shader uniform compatibility, emitter expression compatibility, and block sound_type & map_color modifiers."
+version = "0.2.0"
+description = "Extends Horizon's Polytone support: post_shaders, global_expressions, end_of_frame, lightmaps, inline & color_modifier colormaps, particle/fluid/shader compat, and block sound_type & map_color."
 authors = ["NikitaRTN"]
 api = "0.2"
 side = "client"

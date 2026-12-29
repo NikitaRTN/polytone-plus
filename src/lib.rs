@@ -11,6 +11,7 @@ pub mod expr_rewrite;
 pub mod glsl_compat;
 pub mod json;
 pub mod pack_compat;
+pub mod png_encode;
 pub mod target;
 
 use std::collections::BTreeMap;

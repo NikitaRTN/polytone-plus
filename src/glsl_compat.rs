@@ -17,7 +17,8 @@ const MODEL_EXTRA_BLOCKS: &[&str] = &["Lighting"];
 
 /// Rewrites unsupported non-vanilla `layout(std140) uniform ...` blocks in a core shader.
 ///
-/// Returns `Some(rewritten)` only when at least one unsupported block was replaced.
+/// Returns `Some(rewritten)` only when at least one unsupported block was replaced or
+/// duplicate sky celestials were neutralized.
 pub fn sanitize_core_shader(src: &str, allow_lighting: bool) -> Option<String> {
     let mut out = String::with_capacity(src.len());
     let mut pos = 0usize;
@@ -35,17 +36,24 @@ pub fn sanitize_core_shader(src: &str, allow_lighting: bool) -> Option<String> {
         changed = true;
     }
 
-    if !changed {
-        return None;
+    if changed {
+        out.push_str(&src[pos..]);
+    } else {
+        out.push_str(src);
     }
-    out.push_str(&src[pos..]);
-    // If a core sky shader/header depended on `PolyGlobals` to draw duplicate opaque
-    // celestials in the sky pass, neutralize `opaqueCelestials` so Horizon's real moving
-    // sun and moon render without a second frozen celestial overlaid on top.
-    if !allow_lighting && out.contains("const float PolySunAngle") {
-        out = neutralize_duplicate_sky_celestials(&out);
+
+    // Horizon draws the moving sun and moon natively without running a pack's
+    // `position_tex.fsh` discard pass. Always neutralize `opaqueCelestials(...)` in core
+    // sky headers so a second sun/moon is never drawn on top of Horizon's celestials.
+    if !allow_lighting && out.contains("vec3 opaqueCelestials(") {
+        let neutralized = neutralize_duplicate_sky_celestials(&out);
+        if neutralized != out {
+            out = neutralized;
+            changed = true;
+        }
     }
-    Some(out)
+
+    changed.then_some(out)
 }
 
 /// Replaces the body of `vec3 opaqueCelestials(vec3 <bg>, ...)` with `return <bg>;`
