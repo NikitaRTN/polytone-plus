@@ -45,8 +45,14 @@ pub fn apply_sound_override(block_id: &str, sound: &mut BlockSoundType) {
     }
 }
 
-/// Entry point called by the `map_color_at` RETURN mixin to apply Polytone `block_modifiers`
+/// Entry point called by the `map_color_at` HEAD mixin to apply Polytone `block_modifiers`
 /// `map_color` overrides, resolving hex colors against Horizon's runtime `MAP_COLORS` palette.
 pub fn override_map_color(block_id: &str, palette_rgb: &[u32]) -> Option<u8> {
     block_mods::lookup_map_color(block_id, palette_rgb)
+}
+
+/// Entry point called by the `ParticleEngine::add_with` HEAD mixin to honor Polytone's
+/// `force_spawn: true` and invisible emitter particles even under `Particles: Minimal`.
+pub fn should_force_spawn_particle(particle_id: &str) -> bool {
+    pack_compat::should_force_spawn_particle(particle_id)
 }

@@ -366,11 +366,187 @@ fn adapt_particle_methods(src: &str) -> String {
     out = replace_member_access(&out, &["c", "camera"], "yaw", "0");
     // `<var>.hasBlockTag('...')` -> `0` (ParticleHost does not expose hasBlockTag).
     out = replace_method_call_with_args(&out, "hasBlockTag", "0");
+    // `colormap(...)` inside particle expressions (ParticleHost only supports `config(...)`).
+    out = replace_particle_colormap_calls(&out);
     // Simplify dead `||0&&...` / `&&!0` branches left by `hasBlockTag` removal so
     // long unrolled expressions fit within Horizon's 512-token expression cap.
     out = simplify_dead_zero_branches(&out);
     if count_expr_tokens(&out) > 490 {
         out = trim_unrolled_if_steps(&out, 480);
+    }
+    out
+}
+
+/// Replaces `colormap(...)` function calls in particle expressions (which Horizon's
+/// `ParticleHost` does not implement) with a packed ARGB integer fallback.
+fn replace_particle_colormap_calls(src: &str) -> String {
+    if !src.contains("colormap(") {
+        return src.to_owned();
+    }
+    let mut out = String::with_capacity(src.len());
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' || bytes[i] == b'"' {
+            let q = bytes[i];
+            out.push(q as char);
+            i += 1;
+            while i < bytes.len() {
+                let c = bytes[i];
+                out.push(c as char);
+                i += 1;
+                if c == b'\\' && i < bytes.len() {
+                    out.push(bytes[i] as char);
+                    i += 1;
+                } else if c == q {
+                    break;
+                }
+            }
+            continue;
+        }
+        if src[i..].starts_with("colormap(")
+            && (i == 0 || (!is_ident_char(bytes[i - 1]) && bytes[i - 1] != b'.'))
+        {
+            let args_start = i + "colormap(".len();
+            let mut cur = args_start;
+            let mut depth = 1i32;
+            while cur < bytes.len() && depth > 0 {
+                match bytes[cur] {
+                    b'\'' | b'"' => {
+                        let q = bytes[cur];
+                        cur += 1;
+                        while cur < bytes.len() {
+                            if bytes[cur] == b'\\' {
+                                cur += 2;
+                                continue;
+                            }
+                            if bytes[cur] == q {
+                                cur += 1;
+                                break;
+                            }
+                            cur += 1;
+                        }
+                        continue;
+                    }
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                cur += 1;
+            }
+            if depth == 0 {
+                let call_body = &src[args_start..cur - 1];
+                if call_body.contains("water") {
+                    // Vanilla overworld water blue (#3F76E4 with opaque alpha = -12618012).
+                    out.push_str("-12618012");
+                } else {
+                    out.push_str("-1");
+                }
+                i = cur;
+                continue;
+            }
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Parsed `polytone/biome_id_mappers` tables: `mapper_id -> (texture_size, [(biome_id, index)])`.
+pub type BiomeIdMappers = BTreeMap<String, (f64, Vec<(String, f64)>)>;
+
+/// Expands `o.biomeIndex('<mapper_id>')` calls in expression-only colormaps into a
+/// compact ternary chain on `o.biome()`, using the pack's `polytone/biome_id_mappers`.
+pub fn expand_biome_index(src: &str, mappers: &BiomeIdMappers) -> String {
+    if !src.contains("biomeIndex(") {
+        return src.to_owned();
+    }
+    let mut out = String::with_capacity(src.len());
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' || bytes[i] == b'"' {
+            let q = bytes[i];
+            out.push(q as char);
+            i += 1;
+            while i < bytes.len() {
+                let c = bytes[i];
+                out.push(c as char);
+                i += 1;
+                if c == b'\\' && i < bytes.len() {
+                    out.push(bytes[i] as char);
+                    i += 1;
+                } else if c == q {
+                    break;
+                }
+            }
+            continue;
+        }
+        let mut matched = None;
+        if i == 0 || (!is_ident_char(bytes[i - 1]) && bytes[i - 1] != b'.') {
+            for root in ["o", "object", "p", "player", "c", "camera"] {
+                let pat = format!("{root}.biomeIndex(");
+                if src[i..].starts_with(&pat) {
+                    let mut cur = i + pat.len();
+                    let mut depth = 1i32;
+                    let args_start = cur;
+                    while cur < bytes.len() && depth > 0 {
+                        match bytes[cur] {
+                            b'\'' | b'"' => {
+                                let q = bytes[cur];
+                                cur += 1;
+                                while cur < bytes.len() {
+                                    if bytes[cur] == b'\\' {
+                                        cur += 2;
+                                        continue;
+                                    }
+                                    if bytes[cur] == q {
+                                        cur += 1;
+                                        break;
+                                    }
+                                    cur += 1;
+                                }
+                                continue;
+                            }
+                            b'(' => depth += 1,
+                            b')' => depth -= 1,
+                            _ => {}
+                        }
+                        cur += 1;
+                    }
+                    if depth == 0 {
+                        let arg = src[args_start..cur - 1]
+                            .trim()
+                            .trim_matches(['\'', '"']);
+                        matched = Some((cur, arg.to_owned()));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((end, mapper_raw)) = matched {
+            let mapper_id = crate::target::normalize_id(&mapper_raw);
+            if let Some((size, entries)) = mappers.get(&mapper_id)
+                && !entries.is_empty()
+                && *size > 0.0
+            {
+                // Build a compact ternary chain `(o.biome()=='a'?v1:(o.biome()=='b'?v2:0))`.
+                let mut expr = String::from("0");
+                for (biome_id, idx_val) in entries.iter().rev() {
+                    let norm = *idx_val / *size;
+                    expr = format!("(o.biome()=='{biome_id}'?{norm:.6}:{expr})");
+                }
+                out.push_str(&expr);
+            } else {
+                out.push('0');
+            }
+            i = end;
+        } else {
+            let ch = src[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
     }
     out
 }

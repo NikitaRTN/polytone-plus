@@ -1,6 +1,6 @@
 id = "polytone_plus"
 name = "Polytone Plus"
-version = "0.1.2"
+version = "0.1.3"
 description = "Extends Horizon's built-in Polytone resource-pack support with post_shaders, global_expressions, end_of_frame post effects (lens flare), core shader uniform compatibility, emitter expression compatibility, and block sound_type & map_color modifiers."
 authors = ["NikitaRTN"]
 api = "0.2"
@@ -46,4 +46,18 @@ helper = "src/mixins/map_color.rs"
 bindings = [
   { name = "game", ty = "&mut Game<'_>", value = "&mut *self" },
   { name = "state", ty = "BlockStateId", value = "state" },
+]
+
+[[native.mixin]]
+id = "particle_force_spawn"
+target = "horizon_client_render::particles::ParticleEngine::add_with"
+kind = "HEAD"
+cancellable = true
+helper = "src/mixins/particle_force_spawn.rs"
+bindings = [
+  { name = "engine", ty = "&mut ParticleEngine", value = "&mut *self" },
+  { name = "options", ty = "&ParticleOptions", value = "options" },
+  { name = "p", ty = "[f64; 3]", value = "p" },
+  { name = "v", ty = "[f64; 3]", value = "v" },
+  { name = "override_limiter", ty = "bool", value = "override_limiter" },
 ]
