@@ -52,7 +52,8 @@ pub fn override_map_color(block_id: &str, palette_rgb: &[u32]) -> Option<u8> {
 }
 
 /// Entry point called by the `ParticleEngine::add_with` HEAD mixin to honor Polytone's
-/// `force_spawn: true` and invisible emitter particles even under `Particles: Minimal`.
-pub fn should_force_spawn_particle(particle_id: &str) -> bool {
-    pack_compat::should_force_spawn_particle(particle_id)
+/// `force_spawn: true`, invisible emitters, and pack custom particles even under
+/// `Particles: Minimal` or beyond the 32-block vanilla limiter.
+pub fn should_bypass_particle_limiter(particle_id: &str, distance_sq: f64) -> bool {
+    pack_compat::should_bypass_particle_limiter(particle_id, distance_sq)
 }

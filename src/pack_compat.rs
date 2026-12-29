@@ -36,23 +36,49 @@ use crate::target::{implicit_id, is_ignored, normalize_id};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::RwLock;
 
-/// Custom particle IDs in the active resource pack that should bypass Horizon's
-/// `particles:2` (Minimal) and 32-block spawn limiter:
+/// Custom particle IDs in the active resource pack that bypass Horizon's `particles:2`
+/// (Minimal) filter and 32-block spawn limiter with unlimited range:
 /// - custom particles with `"force_spawn": true`, and
-/// - invisible emitter particles (`"render_type": "invisible"` with non-empty `particle_emitters`)
-///   so weather/rain/sandstorm emitters stay alive even when the user's Particles option is Minimal.
+/// - invisible emitter particles (`"render_type": "invisible"` with non-empty `particle_emitters`).
 static FORCE_SPAWN_PARTICLES: RwLock<BTreeSet<String>> = RwLock::new(BTreeSet::new());
 
-/// Returns `true` if `particle_id` should bypass Horizon's spawn limiter / Minimal filter.
+/// All Polytone custom particle IDs defined by the active resource pack. These bypass
+/// Horizon's `particles:2` (Minimal) filter within 64 blocks (`4096.0` squared) so pack
+/// ambience (sandstorms, falling leaves, dust, tumbleweeds, petals, fog, fireflies, etc.)
+/// remains visible even when the player has `Particles: Minimal`, and distant spawners
+/// such as sandstorm emitters (>32 blocks) are not clipped.
+static CUSTOM_PARTICLES: RwLock<BTreeSet<String>> = RwLock::new(BTreeSet::new());
+
+const CUSTOM_PARTICLE_MAX_DIST_SQ: f64 = 64.0 * 64.0;
+
+/// Returns `true` if `particle_id` should bypass Horizon's spawn limiter / Minimal filter
+/// at squared distance `distance_sq` from the camera.
+pub fn should_bypass_particle_limiter(particle_id: &str, distance_sq: f64) -> bool {
+    if FORCE_SPAWN_PARTICLES
+        .read()
+        .is_ok_and(|set| set.contains(particle_id))
+    {
+        return true;
+    }
+    distance_sq <= CUSTOM_PARTICLE_MAX_DIST_SQ
+        && CUSTOM_PARTICLES
+            .read()
+            .is_ok_and(|set| set.contains(particle_id))
+}
+
+/// Returns `true` if `particle_id` is in the unlimited-range force-spawn set.
 pub fn should_force_spawn_particle(particle_id: &str) -> bool {
     FORCE_SPAWN_PARTICLES
         .read()
         .is_ok_and(|set| set.contains(particle_id))
 }
 
-fn set_force_spawn_particles(ids: BTreeSet<String>) {
+fn set_particle_sets(force_spawn: BTreeSet<String>, all_custom: BTreeSet<String>) {
     if let Ok(mut guard) = FORCE_SPAWN_PARTICLES.write() {
-        *guard = ids;
+        *guard = force_spawn;
+    }
+    if let Ok(mut guard) = CUSTOM_PARTICLES.write() {
+        *guard = all_custom;
     }
 }
 
@@ -187,10 +213,14 @@ where
         ("assets/minecraft/shaders/core/sky.fsh", false),
         ("assets/minecraft/shaders/core/stars.vsh", false),
         ("assets/minecraft/shaders/core/stars.fsh", false),
+        ("assets/minecraft/shaders/core/block.vsh", true),
+        ("assets/minecraft/shaders/core/block.fsh", true),
         ("assets/minecraft/shaders/core/entity.vsh", true),
         ("assets/minecraft/shaders/core/entity.fsh", true),
         ("assets/minecraft/shaders/core/item.vsh", true),
         ("assets/minecraft/shaders/core/item.fsh", true),
+        ("assets/minecraft/shaders/core/particle.vsh", true),
+        ("assets/minecraft/shaders/core/particle.fsh", true),
     ] {
         sanitize_shader_with_includes(
             shader_path,
@@ -202,22 +232,36 @@ where
         );
     }
 
+    // 5b. Adapt particle definitions whose sprite texture is a Polytone procedural shader
+    //     marker (e.g. `wind/procedural56`, which relies on `particle_no_cutoff.fsh` that
+    //     Horizon does not execute) to use real sprite frames already shipped in the pack,
+    //     so Horizon renders translucent wind gusts instead of giant 2x2 marker squares.
+    let procedural_wind_replaced = adapt_procedural_wind_particle(&file_set, &read, &mut overlay);
+
     // 6. Adapt `custom_particles`, `entity_modifiers`, `block_modifiers`, `biome_modifiers`,
     //    `dimension_modifiers`, extract block `sound_type` / `map_color` overrides, and collect
-    //    `force_spawn` / invisible emitter custom particle IDs.
+    //    custom particle IDs for the `ParticleEngine::add_with` limiter bypass.
     let mut parsed_block_mods: Vec<(String, Json)> = Vec::new();
     let mut force_spawn_ids: BTreeSet<String> = BTreeSet::new();
+    let mut all_custom_ids: BTreeSet<String> = BTreeSet::new();
     for path in files {
         if is_polytone_kind(path, "custom_particles") {
             if let Some(mut json) = read_json(&read, path)
                 && !is_ignored(&json)
             {
-                if let Some(id) = implicit_id(path, "custom_particles")
-                    && is_force_spawn_or_emitter(&json)
-                {
-                    force_spawn_ids.insert(id);
+                let mut changed = false;
+                if let Some(id) = implicit_id(path, "custom_particles") {
+                    if is_force_spawn_or_emitter(&json) {
+                        force_spawn_ids.insert(id.clone());
+                    }
+                    all_custom_ids.insert(id.clone());
+                    if procedural_wind_replaced && id == "davidparticles:wind" {
+                        changed |= adapt_procedural_wind_custom_particle(&mut json);
+                    }
                 }
-                if rewrite_particle_json(&mut json, &globals) {
+                changed |= adapt_gpu_rain_particle(&mut json);
+                changed |= rewrite_particle_json(&mut json, &globals);
+                if changed {
                     overlay.insert(path.clone(), json.to_json_string().into_bytes());
                 }
             }
@@ -258,12 +302,12 @@ where
         }
     }
 
-    // Publish active block sound_type & map_color overrides and force-spawn particle set atomically.
+    // Publish active block sound_type & map_color overrides and particle sets atomically.
     let table = BlockModifierTable::from_entries(
         parsed_block_mods.iter().map(|(p, j)| (p.as_str(), j)),
     );
     block_mods::set_active(table);
-    set_force_spawn_particles(force_spawn_ids);
+    set_particle_sets(force_spawn_ids, all_custom_ids);
 
     // 7. Process `polytone/sound_events.csv` entries missing from `<namespace>/sounds.json`.
     augment_sound_events_csv(files, &file_set, &read, &mut overlay);
@@ -430,6 +474,149 @@ fn rewrite_frame_strings_recursive(
                 }
             }
             changed
+        }
+        _ => false,
+    }
+}
+
+/// Replaces a `wind.json` particle definition that references `procedural56` (a 2x2 shader
+/// marker texture for `particle_no_cutoff.fsh`, which Horizon does not execute) with the
+/// pack's real drawn translucent wind gust sprites (`gust_`..`gust_3`) when present.
+fn adapt_procedural_wind_particle<F: Fn(&str) -> Option<Vec<u8>>>(
+    file_set: &BTreeSet<&str>,
+    read: &F,
+    overlay: &mut BTreeMap<String, Vec<u8>>,
+) -> bool {
+    let wind_def_path = "assets/davidparticles/particles/wind.json";
+    if !file_set.contains(wind_def_path)
+        || !file_set.contains("assets/davidparticles/textures/particle/wind/gust_0.png")
+    {
+        return false;
+    }
+    let Some(mut json) = read_json(read, wind_def_path) else {
+        return false;
+    };
+    let uses_procedural = json
+        .get("textures")
+        .and_then(Json::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Json::as_str)
+                .any(|s| s.contains("procedural56"))
+        });
+    if !uses_procedural {
+        return false;
+    }
+    let mut sprites: Vec<Json> = Vec::new();
+    for sprite in [
+        "davidparticles:wind/gust_",
+        "davidparticles:wind/gust_0",
+        "davidparticles:wind/gust_1",
+        "davidparticles:wind/gust_2",
+        "davidparticles:wind/gust_3",
+    ] {
+        let rel = format!(
+            "assets/davidparticles/textures/particle/{}.png",
+            sprite.trim_start_matches("davidparticles:")
+        );
+        if file_set.contains(rel.as_str()) {
+            sprites.push(Json::String(sprite.to_owned()));
+        }
+    }
+    if sprites.is_empty() {
+        return false;
+    }
+    if let Some(obj) = json.as_object_mut() {
+        obj.insert("textures".to_owned(), Json::Array(sprites));
+    }
+    overlay.insert(
+        wind_def_path.to_owned(),
+        json.to_json_string().into_bytes(),
+    );
+    true
+}
+
+/// Adapts `davidparticles:wind`'s custom particle JSON once its procedural shader marker
+/// sprite has been replaced with drawn gust sprites: replaces shader-packed RGB expressions
+/// (`(o.age+0.25)/255`, `(o.life+0.25)/255`, `o.custom`) with clean soft white, boosts
+/// alpha for the translucent gust sprites, and sets a Horizon-supported `rotation_mode`.
+fn adapt_procedural_wind_custom_particle(json: &mut Json) -> bool {
+    let Some(obj) = json.as_object_mut() else {
+        return false;
+    };
+    if let Some(init) = obj.get_mut("initializer").and_then(Json::as_object_mut) {
+        init.insert("red".to_owned(), Json::String("0.95".to_owned()));
+        init.insert("green".to_owned(), Json::String("0.95".to_owned()));
+        init.insert("blue".to_owned(), Json::String("0.95".to_owned()));
+        init.insert(
+            "size".to_owned(),
+            Json::String("2.0 + r.rand()*0.8".to_owned()),
+        );
+    }
+    if let Some(ticker) = obj.get_mut("ticker").and_then(Json::as_object_mut) {
+        ticker.remove("red");
+        ticker.remove("green");
+        ticker.remove("blue");
+        ticker.insert(
+            "alpha".to_owned(),
+            Json::String(
+                "(0.35 + o.custom * 0.45) * min(max(o.age / 8, 0), 1) * min(max((o.life - o.age) / 8, 0), 1)"
+                    .to_owned(),
+            ),
+        );
+    }
+    obj.insert(
+        "rotation_mode".to_owned(),
+        Json::String("movement_aligned".to_owned()),
+    );
+    true
+}
+
+/// Supplies clean fallback physics and visibility for GPU rain particles whose custom GLSL
+/// shader (`davidparticles:rain_gpu`, `davidparticles:default_rain_gpu`) is not executed by
+/// Horizon's built-in CPU-simulated `polytone_gpu` renderer.
+fn adapt_gpu_rain_particle(json: &mut Json) -> bool {
+    let Some(obj) = json.as_object_mut() else {
+        return false;
+    };
+    let is_gpu = obj
+        .get("type")
+        .and_then(Json::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("gpu"));
+    if !is_gpu {
+        return false;
+    }
+    let Some(shader) = obj.get("shader").and_then(Json::as_str) else {
+        return false;
+    };
+    match shader {
+        "davidparticles:rain_gpu" => {
+            // `de_thunder_rain` relies on `rain_gpu.vsh` for gravity, diagonal motion, color,
+            // and boosting `alpha` up from 0.025. Without the custom shader it would be nearly
+            // invisible and frozen midair.
+            obj.entry("gravity".to_owned())
+                .or_insert(Json::Number(0.15));
+            obj.entry("rotation_mode".to_owned())
+                .or_insert_with(|| Json::String("movement_aligned".to_owned()));
+            if let Some(init) = obj.get_mut("initializer").and_then(Json::as_object_mut) {
+                init.insert("alpha".to_owned(), Json::String("0.35".to_owned()));
+                init.entry("dx".to_owned())
+                    .or_insert_with(|| Json::String("-0.18".to_owned()));
+                init.entry("dy".to_owned())
+                    .or_insert_with(|| Json::String("-0.75".to_owned()));
+                init.entry("red".to_owned()).or_insert(Json::Number(0.45));
+                init.entry("green".to_owned()).or_insert(Json::Number(0.65));
+                init.entry("blue".to_owned()).or_insert(Json::Number(0.88));
+            }
+            true
+        }
+        "davidparticles:default_rain_gpu" => {
+            if let Some(init) = obj.get_mut("initializer").and_then(Json::as_object_mut) {
+                init.insert("alpha".to_owned(), Json::String("0.28".to_owned()));
+                init.entry("dy".to_owned())
+                    .or_insert_with(|| Json::String("-0.45".to_owned()));
+            }
+            true
         }
         _ => false,
     }
@@ -1144,11 +1331,54 @@ mod tests {
         assert!(!nether.contains("biomeIndex("));
         assert!(nether.contains("o.biome()=='minecraft:basalt_deltas'"));
 
-        // Verify force_spawn & invisible emitters were registered.
+        // Verify force_spawn, invisible emitters, and general custom particles limiter rules.
         assert!(should_force_spawn_particle("davidparticles:default_rain"));
         assert!(should_force_spawn_particle("davidparticles:de_thunder_rain"));
         assert!(should_force_spawn_particle("davidparticles:rain_emitter"));
         assert!(should_force_spawn_particle("davidparticles:desert_weather_emitter"));
+        assert!(should_bypass_particle_limiter("davidparticles:sand_mote", 2000.0));
+        assert!(should_bypass_particle_limiter("davidparticles:sand_mote_emit", 1800.0));
+        assert!(should_bypass_particle_limiter("davidparticles:dust", 400.0));
+        assert!(!should_bypass_particle_limiter("davidparticles:sand_mote", 5000.0));
+        assert!(should_bypass_particle_limiter("davidparticles:rain_emitter", 99999.0));
+
+        // Verify procedural wind marker square is replaced with real gust sprites.
+        let wind_tex = std::str::from_utf8(
+            overlay
+                .get("assets/davidparticles/particles/wind.json")
+                .expect("wind.json procedural56 marker must be replaced"),
+        )
+        .unwrap();
+        assert!(!wind_tex.contains("procedural56"));
+        assert!(wind_tex.contains("davidparticles:wind/gust_0"));
+        let wind_custom = std::str::from_utf8(
+            overlay
+                .get("assets/davidparticles/polytone/custom_particles/wind.json")
+                .expect("wind custom_particle must be adapted"),
+        )
+        .unwrap();
+        assert!(!wind_custom.contains("/ 255"));
+        assert!(wind_custom.contains("movement_aligned"));
+
+        // Verify GPU thunder rain gets fallback gravity & visibility.
+        let thunder_rain = std::str::from_utf8(
+            overlay
+                .get("assets/davidparticles/polytone/custom_particles/de_thunder_rain.json")
+                .expect("de_thunder_rain must be adapted for CPU polytone_gpu"),
+        )
+        .unwrap();
+        assert!(thunder_rain.contains("\"gravity\":0.15"));
+        assert!(thunder_rain.contains("movement_aligned"));
+        assert!(!thunder_rain.contains("0.025"));
+
+        // Verify water_surface_check camera.lookingToward(...) is adapted.
+        let wsc = std::str::from_utf8(
+            overlay
+                .get("assets/davidparticles/polytone/custom_particles/water_surface_check.json")
+                .expect("water_surface_check lookingToward must be adapted"),
+        )
+        .unwrap();
+        assert!(!wsc.contains("lookingToward"));
 
         // Verify landing_ring_frame_0 colormap(...) call was adapted.
         let ring = std::str::from_utf8(

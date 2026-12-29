@@ -366,6 +366,8 @@ fn adapt_particle_methods(src: &str) -> String {
     out = replace_member_access(&out, &["c", "camera"], "yaw", "0");
     // `<var>.hasBlockTag('...')` -> `0` (ParticleHost does not expose hasBlockTag).
     out = replace_method_call_with_args(&out, "hasBlockTag", "0");
+    // `camera.lookingToward(...)` -> `1` (ParticleHost does not expose lookingToward).
+    out = replace_method_call_with_args(&out, "lookingToward", "1");
     // `colormap(...)` inside particle expressions (ParticleHost only supports `config(...)`).
     out = replace_particle_colormap_calls(&out);
     // Simplify dead `||0&&...` / `&&!0` branches left by `hasBlockTag` removal so
