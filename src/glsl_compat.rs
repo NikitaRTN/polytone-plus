@@ -39,7 +39,56 @@ pub fn sanitize_core_shader(src: &str, allow_lighting: bool) -> Option<String> {
         return None;
     }
     out.push_str(&src[pos..]);
+    // If a core sky shader/header depended on `PolyGlobals` to draw duplicate opaque
+    // celestials in the sky pass, neutralize `opaqueCelestials` so Horizon's real moving
+    // sun and moon render without a second frozen celestial overlaid on top.
+    if !allow_lighting && out.contains("const float PolySunAngle") {
+        out = neutralize_duplicate_sky_celestials(&out);
+    }
     Some(out)
+}
+
+/// Replaces the body of `vec3 opaqueCelestials(vec3 <bg>, ...)` with `return <bg>;`
+/// when `PolyGlobals` is not bound by the sky pipeline.
+fn neutralize_duplicate_sky_celestials(src: &str) -> String {
+    let Some(fn_pos) = src.find("vec3 opaqueCelestials(") else {
+        return src.to_owned();
+    };
+    let rest = &src[fn_pos..];
+    let Some(open_rel) = rest.find('{') else {
+        return src.to_owned();
+    };
+    let sig = &rest[..open_rel];
+    // Extract first parameter name (`vec3 background`).
+    let first_param = sig
+        .split('(')
+        .nth(1)
+        .and_then(|p| p.split(',').next())
+        .and_then(|p| p.split_whitespace().last())
+        .unwrap_or("background");
+
+    let open = fn_pos + open_rel;
+    let bytes = src.as_bytes();
+    let mut cur = open + 1;
+    let mut depth = 1i32;
+    while cur < bytes.len() && depth > 0 {
+        if bytes[cur] == b'{' {
+            depth += 1;
+        } else if bytes[cur] == b'}' {
+            depth -= 1;
+        }
+        cur += 1;
+    }
+    if depth != 0 {
+        return src.to_owned();
+    }
+    let mut out = String::with_capacity(src.len());
+    out.push_str(&src[..open]);
+    out.push_str("{ return ");
+    out.push_str(first_param);
+    out.push_str("; }");
+    out.push_str(&src[cur..]);
+    out
 }
 
 #[derive(Debug)]

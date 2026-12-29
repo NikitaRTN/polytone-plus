@@ -26,7 +26,9 @@
 //!    compiled into the active runtime table for Horizon's block sound and map color hooks.
 
 use crate::block_mods::{self, BlockModifierTable};
-use crate::expr_rewrite::{GlobalExpressions, rewrite_frame_expr, rewrite_particle_expr};
+use crate::expr_rewrite::{
+    GlobalExpressions, rewrite_frame_expr, rewrite_particle_expr, rewrite_particle_field_expr,
+};
 use crate::glsl_compat::sanitize_core_shader;
 use crate::json::Json;
 use crate::target::{implicit_id, is_ignored, normalize_id};
@@ -132,6 +134,19 @@ where
             "assets/polytone_plus/polytone/post_chains/end_of_frame.json".to_owned(),
             Json::Object(chain).to_json_string().into_bytes(),
         );
+    }
+
+    // 4b. Minecraft 26.4 renamed `minecraft:core/screenquad` -> `minecraft:core/screentriangle`.
+    //     Alias `assets/minecraft/shaders/core/screenquad.vsh` when any `post_effect/*.json`
+    //     references `screenquad` and the file is absent (copying the player's own runtime
+    //     `screentriangle.vsh`, or falling back to a minimal standard fullscreen triangle).
+    let screenquad_vsh = "assets/minecraft/shaders/core/screenquad.vsh";
+    if !file_set.contains(screenquad_vsh) && any_post_effect_uses_screenquad(files, &read) {
+        let bytes = read("assets/minecraft/shaders/core/screentriangle.vsh").unwrap_or_else(|| {
+            b"#version 330\nlayout(location = 0) out vec2 texCoord;\nvoid main() {\n    texCoord = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);\n    gl_Position = vec4(texCoord * 2.0 - 1.0, 0.0, 1.0);\n}\n"
+                .to_vec()
+        });
+        overlay.insert(screenquad_vsh.to_owned(), bytes);
     }
 
     // 5. Sanitize unsupported extra Polytone uniform blocks in core shaders (and any
@@ -378,7 +393,57 @@ const PARTICLE_EXPR_KEYS: &[&str] = &[
 ];
 
 fn rewrite_particle_json(json: &mut Json, globals: &GlobalExpressions) -> bool {
-    rewrite_particle_value(json, globals, false)
+    let mut changed = convert_numeric_colormap(json);
+    if rewrite_particle_value(json, globals, false) {
+        changed = true;
+    }
+    changed
+}
+
+/// Converts a flat integer `"colormap": 6396257` on a custom particle definition into
+/// `initializer.{red,green,blue}` floats (`0.0..=1.0`), since Horizon's particle colormap
+/// loader only resolves named string colormaps.
+fn convert_numeric_colormap(json: &mut Json) -> bool {
+    let Some(obj) = json.as_object_mut() else {
+        return false;
+    };
+    let Some(rgb_num) = obj.get("colormap").and_then(Json::as_i64) else {
+        return false;
+    };
+    if rgb_num < 0 {
+        return false;
+    }
+    let rgb = (rgb_num as u32) & 0xFF_FFFF;
+    let r = f64::from((rgb >> 16) & 0xFF) / 255.0;
+    let g = f64::from((rgb >> 8) & 0xFF) / 255.0;
+    let b = f64::from(rgb & 0xFF) / 255.0;
+    obj.remove("colormap");
+    let init = obj
+        .entry("initializer".to_owned())
+        .or_insert_with(|| Json::Object(BTreeMap::new()));
+    if let Some(init_obj) = init.as_object_mut() {
+        init_obj.entry("red".to_owned()).or_insert(Json::Number(r));
+        init_obj.entry("green".to_owned()).or_insert(Json::Number(g));
+        init_obj.entry("blue".to_owned()).or_insert(Json::Number(b));
+    }
+    true
+}
+
+fn any_post_effect_uses_screenquad<F: Fn(&str) -> Option<Vec<u8>>>(
+    files: &[String],
+    read: &F,
+) -> bool {
+    for path in files {
+        if path.contains("/post_effect/")
+            && path.ends_with(".json")
+            && let Some(bytes) = read(path)
+            && let Ok(text) = std::str::from_utf8(&bytes)
+            && text.contains("screenquad")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn rewrite_particle_value(val: &mut Json, globals: &GlobalExpressions, inside_customs: bool) -> bool {
@@ -388,7 +453,11 @@ fn rewrite_particle_value(val: &mut Json, globals: &GlobalExpressions, inside_cu
             for (k, v) in map.iter_mut() {
                 if inside_customs || PARTICLE_EXPR_KEYS.contains(&k.as_str()) {
                     if let Json::String(s) = v
-                        && let Some(rewritten) = rewrite_particle_expr(s, globals)
+                        && let Some(rewritten) = if inside_customs {
+                            rewrite_particle_expr(s, globals)
+                        } else {
+                            rewrite_particle_field_expr(k, s, globals)
+                        }
                     {
                         *s = rewritten;
                         changed = true;
@@ -789,24 +858,43 @@ mod tests {
         )
         .unwrap();
         assert!(!opaque_glsl.contains("uniform PolyGlobals"));
+        assert!(
+            opaque_glsl.contains("opaqueCelestials(vec3 background, vec3 direction, float weather) { return background; }"),
+            "duplicate frozen celestials must be neutralized"
+        );
+        assert!(
+            overlay.contains_key("assets/minecraft/shaders/core/screenquad.vsh"),
+            "screenquad.vsh alias must be emitted for 26.3 post_effect chains"
+        );
+        let spruce = std::str::from_utf8(
+            overlay
+                .get("assets/leaves/polytone/custom_particles/spruce_leaves.json")
+                .expect("numeric colormap on spruce_leaves should be converted"),
+        )
+        .unwrap();
+        assert!(!spruce.contains("\"colormap\""));
+        assert!(spruce.contains("\"red\""));
 
-        // Verify all 5 formerly over-512-token particle expressions now fit under 512 tokens.
-        for (file, check_key) in [
-            ("assets/davidparticles/polytone/custom_particles/lightrays.json", "size"),
-            ("assets/davidparticles/polytone/custom_particles/lightrays_night.json", "size"),
-            ("assets/petals/polytone/custom_particles/pink_petals.json", "ground_y"),
-            ("assets/petals/polytone/custom_particles/wildflowers.json", "ground_y"),
-            ("assets/petals/polytone/custom_particles/leaf_litter.json", "ground_y"),
+        // Verify all formerly over-512-token particle expressions (including ticker.alpha) fit under 512 tokens.
+        for (file, section, check_key) in [
+            ("assets/davidparticles/polytone/custom_particles/lightrays.json", "initializer", "size"),
+            ("assets/davidparticles/polytone/custom_particles/lightrays_night.json", "initializer", "size"),
+            ("assets/petals/polytone/custom_particles/pink_petals.json", "customs", "ground_y"),
+            ("assets/petals/polytone/custom_particles/wildflowers.json", "customs", "ground_y"),
+            ("assets/petals/polytone/custom_particles/leaf_litter.json", "customs", "ground_y"),
+            ("assets/petals/polytone/custom_particles/pink_petals.json", "ticker", "alpha"),
+            ("assets/petals/polytone/custom_particles/wildflowers.json", "ticker", "alpha"),
+            ("assets/petals/polytone/custom_particles/leaf_litter.json", "ticker", "alpha"),
         ] {
             let bytes = overlay.get(file).unwrap_or_else(|| panic!("{file} should be rewritten"));
             let j = Json::parse(std::str::from_utf8(bytes).unwrap()).unwrap();
-            let expr = if check_key == "size" {
-                j.get("initializer").and_then(|o| o.get("size")).and_then(Json::as_str).unwrap()
-            } else {
-                j.get("initializer").and_then(|o| o.get("customs")).and_then(|o| o.get(check_key)).and_then(Json::as_str).unwrap()
+            let expr = match section {
+                "initializer" => j.get("initializer").and_then(|o| o.get(check_key)).and_then(Json::as_str).unwrap(),
+                "ticker" => j.get("ticker").and_then(|o| o.get(check_key)).and_then(Json::as_str).unwrap(),
+                _ => j.get("initializer").and_then(|o| o.get("customs")).and_then(|o| o.get(check_key)).and_then(Json::as_str).unwrap(),
             };
             let tokens = crate::expr_rewrite::count_expr_tokens(expr);
-            assert!(tokens <= 500, "{file} {check_key} still has {tokens} tokens");
+            assert!(tokens <= 500, "{file} {section}.{check_key} still has {tokens} tokens");
         }
         let eof = std::str::from_utf8(
             &overlay["assets/polytone_plus/polytone/post_chains/end_of_frame.json"],

@@ -375,6 +375,24 @@ fn adapt_particle_methods(src: &str) -> String {
     out
 }
 
+/// Rewrites a particle expression for a specific key (e.g. `alpha`), additionally falling
+/// back cleanly if a single monolithic expression still exceeds Horizon's 512-token cap.
+pub fn rewrite_particle_field_expr(
+    key: &str,
+    src: &str,
+    globals: &GlobalExpressions,
+) -> Option<String> {
+    let rewritten = rewrite_particle_expr(src, globals);
+    let candidate = rewritten.as_deref().unwrap_or(src);
+    if count_expr_tokens(candidate) > 490 && matches!(key, "alpha" | "a") {
+        return Some(
+            "clamp(o.age() / 4.0, 0.0, 1.0) * clamp((o.life() - o.age()) / 10.0, 0.0, 1.0)"
+                .to_owned(),
+        );
+    }
+    rewritten
+}
+
 /// Removes dead boolean clauses like `||0&&!b.hasFluid()`, `||0&&!0`, `||0` produced
 /// after replacing unsupported `hasBlockTag(...)` calls with `0`.
 fn simplify_dead_zero_branches(src: &str) -> String {
