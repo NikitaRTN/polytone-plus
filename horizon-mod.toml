@@ -23,7 +23,7 @@ helper = "src/mixins/compose_root.rs"
 bindings = [
   { name = "base_source", ty = "horizon_assets::resource_source::ResourceSource", value = "$arg0" },
   { name = "enabled", ty = "&[Pack]", value = "$arg1" },
-  { name = "operation", ty = "impl FnOnce(horizon_assets::resource_source::ResourceSource, &[Pack]) -> ::std::io::Result<(horizon_assets::resource_source::ResourceSource, bool)>", value = "$operation" },
+  { name = "operation", ty = "impl FnOnce(horizon_assets::resource_source::ResourceSource, &[Pack]) -> ::std::io::Result<(horizon_assets::resource_source::ResourceSource, horizon_assets::resource_source::LeafCullingSupport)>", value = "$operation" },
 ]
 
 [[native.mixin]]

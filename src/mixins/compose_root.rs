@@ -1,8 +1,8 @@
 fn compose_root_compat(
     base_source: horizon_assets::resource_source::ResourceSource,
     enabled: &[Pack],
-    operation: impl FnOnce(horizon_assets::resource_source::ResourceSource, &[Pack]) -> ::std::io::Result<(horizon_assets::resource_source::ResourceSource, bool)>,
-) -> ::std::io::Result<(horizon_assets::resource_source::ResourceSource, bool)> {
+    operation: impl FnOnce(horizon_assets::resource_source::ResourceSource, &[Pack]) -> ::std::io::Result<(horizon_assets::resource_source::ResourceSource, horizon_assets::resource_source::LeafCullingSupport)>,
+) -> ::std::io::Result<(horizon_assets::resource_source::ResourceSource, horizon_assets::resource_source::LeafCullingSupport)> {
     let (source, overrides_leaves) = match operation(base_source, enabled) {
         ::core::result::Result::Ok(pair) => pair,
         ::core::result::Result::Err(err) => return ::core::result::Result::Err(err),
