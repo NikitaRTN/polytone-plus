@@ -370,12 +370,8 @@ fn adapt_particle_methods(src: &str) -> String {
     out = replace_method_call_with_args(&out, "lookingToward", "1");
     // `colormap(...)` inside particle expressions (ParticleHost only supports `config(...)`).
     out = replace_particle_colormap_calls(&out);
-    // Simplify dead `||0&&...` / `&&!0` branches left by `hasBlockTag` removal so
-    // long unrolled expressions fit within Horizon's 512-token expression cap.
+    // Simplify dead `||0&&...` / `&&!0` branches left by `hasBlockTag` removal.
     out = simplify_dead_zero_branches(&out);
-    if count_expr_tokens(&out) > 490 {
-        out = trim_unrolled_if_steps(&out, 480);
-    }
     out
 }
 
@@ -553,24 +549,6 @@ pub fn expand_biome_index(src: &str, mappers: &BiomeIdMappers) -> String {
     out
 }
 
-/// Rewrites a particle expression for a specific key (e.g. `alpha`), additionally falling
-/// back cleanly if a single monolithic expression still exceeds Horizon's 512-token cap.
-pub fn rewrite_particle_field_expr(
-    key: &str,
-    src: &str,
-    globals: &GlobalExpressions,
-) -> Option<String> {
-    let rewritten = rewrite_particle_expr(src, globals);
-    let candidate = rewritten.as_deref().unwrap_or(src);
-    if count_expr_tokens(candidate) > 490 && matches!(key, "alpha" | "a") {
-        return Some(
-            "clamp(o.age() / 4.0, 0.0, 1.0) * clamp((o.life() - o.age()) / 10.0, 0.0, 1.0)"
-                .to_owned(),
-        );
-    }
-    rewritten
-}
-
 /// Removes dead boolean clauses like `||0&&!b.hasFluid()`, `||0&&!0`, `||0` produced
 /// after replacing unsupported `hasBlockTag(...)` calls with `0`.
 fn simplify_dead_zero_branches(src: &str) -> String {
@@ -588,82 +566,6 @@ fn simplify_dead_zero_branches(src: &str) -> String {
         }
         cur = next;
     }
-}
-
-/// Counts approximate expression tokens matching Horizon's 512-token lexer cap.
-pub fn count_expr_tokens(src: &str) -> usize {
-    let b = src.as_bytes();
-    let mut i = 0;
-    let mut count = 0;
-    while i < b.len() {
-        if b[i].is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        count += 1;
-        if b[i] == b'\'' || b[i] == b'"' {
-            let q = b[i];
-            i += 1;
-            while i < b.len() {
-                if b[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if b[i] == q {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-        } else if b[i].is_ascii_alphabetic() || b[i] == b'_' {
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                i += 1;
-            }
-        } else if b[i].is_ascii_digit() {
-            while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
-                i += 1;
-            }
-        } else if matches!(
-            b.get(i..i + 2),
-            Some(b"==" | b"!=" | b"<=" | b">=" | b"&&" | b"||")
-        ) {
-            i += 2;
-        } else {
-            i += 1;
-        }
-    }
-    count
-}
-
-/// When an unrolled expression repeats top-level `if(...){...}` blocks (such as DDA
-/// raymarching or vertical ground scans) past Horizon's 512-token limit, trims trailing
-/// duplicate `if` steps while keeping setup statements, initial steps, and final expression.
-fn trim_unrolled_if_steps(src: &str, max_tokens: usize) -> String {
-    let mut parts: Vec<String> = split_top_level_semicolons(src)
-        .into_iter()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if parts.len() < 4 {
-        return src.to_owned();
-    }
-    while count_expr_tokens(&parts.join(";")) > max_tokens {
-        // Remove the last `if(...)` statement before the final return expression,
-        // keeping at least one `if(...)` step so the logic still runs.
-        let if_indices: Vec<usize> = parts
-            .iter()
-            .enumerate()
-            .take(parts.len().saturating_sub(1))
-            .filter(|(_, s)| s.starts_with("if(") || s.starts_with("if "))
-            .map(|(idx, _)| idx)
-            .collect();
-        if if_indices.len() <= 1 {
-            break;
-        }
-        let drop_idx = *if_indices.last().unwrap();
-        parts.remove(drop_idx);
-    }
-    parts.join(";")
 }
 
 /// Replaces `<root>.<method>()` or `<root>.<method>` outside string literals.

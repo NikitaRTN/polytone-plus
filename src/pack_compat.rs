@@ -13,8 +13,8 @@
 //! 3. Inline colormap objects inside `colors.json` (`biome_colors.*`), `block_modifiers`,
 //!    `fluid_modifiers`, `custom_particles`, and `particle_modifiers` -> extracted into real
 //!    `assets/polytone_plus/polytone/colormaps/inline_cm_<n>.{json,png}` files.
-//! 4. `polytone/post_shaders/**.json` -> mirrored into `polytone/post_chains/**.json`
-//!    (with `g.value(...)` and `FrameHost` compatibility rewrites).
+//! 4. `polytone/post_shaders/**.json` & `polytone/post_chains/**.json` -> rewritten in place
+//!    for `g.value(...)` and missing `FrameHost` methods (Horizon loads both directories natively).
 //! 5. `assets/minecraft/post_effect/end_of_frame.json` + `polytone/shader_modifiers/post/**.json`
 //!    -> synthesized into `assets/polytone_plus/polytone/post_chains/end_of_frame.json`, plus
 //!    `shader_modifiers/core/text.json` expression expansion and `screenquad.vsh` aliasing.
@@ -23,70 +23,24 @@
 //!    local constants, and duplicate `opaqueCelestials` neutralized in sky shaders.
 //! 7. `custom_particles`, `particle_modifiers`, `entity_modifiers`, `block_modifiers`,
 //!    `biome_modifiers`, `dimension_modifiers`, and `colors.json` (`particle.*`) -> expressions,
-//!    numeric colormaps, object `rotation_mode`, procedural wind markers, and GPU rain adapted.
+//!    object `rotation_mode`, procedural wind markers, and GPU rain adapted.
 //! 8. `polytone/sound_events.csv` -> missing sound events with `.ogg` assets added to `sounds.json`.
 //! 9. `polytone/fluid_modifiers/**.json` -> non-flat `fog_colormap` IDs / inline colormaps /
 //!    expression-only colormaps and `fog_radius` expressions forwarded to `dimension_modifiers`.
-//! 10. `polytone/lightmaps/**.png` -> bridged to `assets/minecraft/optifine/lightmap/world{0,-1,1}.png`.
-//! 11. `optifine/color.properties` -> bridged to `polytone/color.properties` when absent.
-//! 12. `polytone/block_modifiers/**.json` -> `sound_type` and `map_color` overrides compiled
+//! 10. `optifine/color.properties` -> bridged to `polytone/color.properties` when absent.
+//! 11. `polytone/block_modifiers/**.json` -> `sound_type` and `map_color` overrides compiled
 //!     into the active runtime table for Horizon's block sound and map color hooks.
 
 use crate::block_mods::{self, BlockModifierTable};
 use crate::expr_rewrite::{
     BiomeIdMappers, GlobalExpressions, expand_biome_index, rewrite_frame_expr,
-    rewrite_particle_expr, rewrite_particle_field_expr,
+    rewrite_particle_expr,
 };
 use crate::glsl_compat::sanitize_core_shader;
 use crate::json::Json;
 use crate::png_encode::encode_rgb_strip_png;
 use crate::target::{implicit_id, is_ignored, normalize_id};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::RwLock;
-
-/// Custom particle IDs in the active resource pack that bypass Horizon's `particles:2`
-/// (Minimal) filter and 32-block spawn limiter with unlimited range:
-/// - custom particles with `"force_spawn": true`, and
-/// - invisible emitter particles (`"render_type": "invisible"` with non-empty `particle_emitters`).
-static FORCE_SPAWN_PARTICLES: RwLock<BTreeSet<String>> = RwLock::new(BTreeSet::new());
-
-/// All Polytone custom particle IDs defined by the active resource pack. These bypass
-/// Horizon's `particles:2` (Minimal) filter within 64 blocks (`4096.0` squared) so pack
-/// ambience remains visible even under `Particles: Minimal`, and distant spawners are not clipped.
-static CUSTOM_PARTICLES: RwLock<BTreeSet<String>> = RwLock::new(BTreeSet::new());
-
-const CUSTOM_PARTICLE_MAX_DIST_SQ: f64 = 64.0 * 64.0;
-
-/// Returns `true` if `particle_id` should bypass Horizon's spawn limiter / Minimal filter
-/// at squared distance `distance_sq` from the camera.
-pub fn should_bypass_particle_limiter(particle_id: &str, distance_sq: f64) -> bool {
-    if FORCE_SPAWN_PARTICLES
-        .read()
-        .is_ok_and(|set| set.contains(particle_id))
-    {
-        return true;
-    }
-    distance_sq <= CUSTOM_PARTICLE_MAX_DIST_SQ
-        && CUSTOM_PARTICLES
-            .read()
-            .is_ok_and(|set| set.contains(particle_id))
-}
-
-/// Returns `true` if `particle_id` is in the unlimited-range force-spawn set.
-pub fn should_force_spawn_particle(particle_id: &str) -> bool {
-    FORCE_SPAWN_PARTICLES
-        .read()
-        .is_ok_and(|set| set.contains(particle_id))
-}
-
-fn set_particle_sets(force_spawn: BTreeSet<String>, all_custom: BTreeSet<String>) {
-    if let Ok(mut guard) = FORCE_SPAWN_PARTICLES.write() {
-        *guard = force_spawn;
-    }
-    if let Ok(mut guard) = CUSTOM_PARTICLES.write() {
-        *guard = all_custom;
-    }
-}
 
 struct InlineColormapEmitter {
     next_id: usize,
@@ -212,21 +166,11 @@ where
         }
     }
 
-    // 3. Mirror `polytone/post_shaders/**.json` into `polytone/post_chains/**.json`,
-    //    and adapt any existing `post_chains/**.json` using missing FrameHost methods.
+    // 3. Rewrite `g.value(...)` and missing `FrameHost` methods in place across both
+    //    `polytone/post_shaders/**.json` and `polytone/post_chains/**.json` (Horizon loads
+    //    both directories natively since #31916).
     for path in files {
-        if is_polytone_kind(path, "post_shaders")
-            && let Some(mut json) = read_json(&read, path)
-        {
-            if is_ignored(&json) {
-                continue;
-            }
-            rewrite_post_chain_json(&mut json, &globals);
-            let target_path = path.replacen("/polytone/post_shaders/", "/polytone/post_chains/", 1);
-            if !file_set.contains(target_path.as_str()) {
-                overlay.insert(target_path, json.to_json_string().into_bytes());
-            }
-        } else if is_polytone_kind(path, "post_chains")
+        if (is_polytone_kind(path, "post_shaders") || is_polytone_kind(path, "post_chains"))
             && let Some(mut json) = read_json(&read, path)
             && !is_ignored(&json)
             && rewrite_post_chain_json(&mut json, &globals)
@@ -314,25 +258,20 @@ where
     let procedural_wind_replaced = adapt_procedural_wind_particle(&file_set, &read, &mut overlay);
 
     // 6. Adapt `custom_particles`, `particle_modifiers`, `entity_modifiers`, `block_modifiers`,
-    //    `biome_modifiers`, `dimension_modifiers`, extract block `sound_type` / `map_color`
-    //    overrides, and collect custom particle IDs for the `ParticleEngine::add_with` bypass.
+    //    `biome_modifiers`, `dimension_modifiers`, and extract block `sound_type` / `map_color`
+    //    overrides.
     let mut parsed_block_mods: Vec<(String, Json)> = Vec::new();
-    let mut force_spawn_ids: BTreeSet<String> = BTreeSet::new();
-    let mut all_custom_ids: BTreeSet<String> = BTreeSet::new();
     for path in files {
         if is_polytone_kind(path, "custom_particles") {
             if let Some(mut json) = read_json(&read, path)
                 && !is_ignored(&json)
             {
                 let mut changed = false;
-                if let Some(id) = implicit_id(path, "custom_particles") {
-                    if is_force_spawn_or_emitter(&json) {
-                        force_spawn_ids.insert(id.clone());
-                    }
-                    all_custom_ids.insert(id.clone());
-                    if procedural_wind_replaced && id == "davidparticles:wind" {
-                        changed |= adapt_procedural_wind_custom_particle(&mut json);
-                    }
+                if let Some(id) = implicit_id(path, "custom_particles")
+                    && procedural_wind_replaced
+                    && id == "davidparticles:wind"
+                {
+                    changed |= adapt_procedural_wind_custom_particle(&mut json);
                 }
                 changed |= extract_inline_colormap_field(
                     &mut json,
@@ -418,12 +357,11 @@ where
         }
     }
 
-    // Publish active block sound_type & map_color overrides and particle sets atomically.
+    // Publish active block sound_type & map_color overrides atomically.
     let table = BlockModifierTable::from_entries(
         parsed_block_mods.iter().map(|(p, j)| (p.as_str(), j)),
     );
     block_mods::set_active(table);
-    set_particle_sets(force_spawn_ids, all_custom_ids);
 
     // 7. Adapt `polytone/colors.json` (inline `biome_colors` colormaps & `particle.*` expressions)
     //    and bridge `assets/minecraft/optifine/color.properties` when absent.
@@ -451,10 +389,6 @@ where
         &read,
         &mut overlay,
     );
-
-    // 10. Bridge Polytone `polytone/lightmaps/**.png` into Horizon's native OptiFine lightmap
-    //     slots (`assets/minecraft/optifine/lightmap/world{0,-1,1}.png`) when absent.
-    augment_polytone_lightmaps(files, &file_set, &read, &mut overlay);
 
     overlay
 }
@@ -1038,49 +972,6 @@ fn adapt_object_rotation_mode(json: &mut Json) -> bool {
     true
 }
 
-/// Bridges Polytone `assets/<ns>/polytone/lightmaps/<dim>.png` into Horizon's native
-/// OptiFine lightmap slots (`assets/minecraft/optifine/lightmap/world{0,-1,1}.png`)
-/// whenever the target slot is not already provided by the pack.
-fn augment_polytone_lightmaps<F: Fn(&str) -> Option<Vec<u8>>>(
-    files: &[String],
-    file_set: &BTreeSet<&str>,
-    read: &F,
-    overlay: &mut BTreeMap<String, Vec<u8>>,
-) {
-    for path in files {
-        let Some(rest) = path.strip_prefix("assets/") else {
-            continue;
-        };
-        let Some((_ns, after_ns)) = rest.split_once('/') else {
-            continue;
-        };
-        let Some(sub) = after_ns.strip_prefix("polytone/lightmaps/") else {
-            continue;
-        };
-        let Some(stem) = sub.strip_suffix(".png") else {
-            continue;
-        };
-        let target = match stem {
-            "overworld" | "world0" | "minecraft/overworld" => {
-                "assets/minecraft/optifine/lightmap/world0.png"
-            }
-            "the_nether" | "nether" | "world-1" | "minecraft/the_nether" => {
-                "assets/minecraft/optifine/lightmap/world-1.png"
-            }
-            "the_end" | "end" | "world1" | "minecraft/the_end" => {
-                "assets/minecraft/optifine/lightmap/world1.png"
-            }
-            _ => continue,
-        };
-        if !file_set.contains(target)
-            && !overlay.contains_key(target)
-            && let Some(bytes) = read(path)
-        {
-            overlay.insert(target.to_owned(), bytes);
-        }
-    }
-}
-
 /// Adapts `assets/<ns>/polytone/colors.json` (extracting inline `biome_colors` colormaps and
 /// rewriting `particle.*` expressions) and mirrors `assets/minecraft/optifine/color.properties`
 /// into `assets/minecraft/polytone/color.properties` when absent.
@@ -1155,23 +1046,6 @@ fn augment_colors_files<F: Fn(&str) -> Option<Vec<u8>>>(
             overlay.insert(path.clone(), json.to_json_string().into_bytes());
         }
     }
-}
-
-/// Returns `true` if a custom particle definition sets `"force_spawn": true` or is an
-/// invisible emitter particle (`render_type == "invisible"` with non-empty `particle_emitters`).
-fn is_force_spawn_or_emitter(json: &Json) -> bool {
-    if json.get("force_spawn").and_then(Json::as_bool) == Some(true) {
-        return true;
-    }
-    let is_invisible = json
-        .get("render_type")
-        .and_then(Json::as_str)
-        .is_some_and(|r| r.eq_ignore_ascii_case("invisible"));
-    let has_emitters = json
-        .get("particle_emitters")
-        .and_then(Json::as_array)
-        .is_some_and(|a| !a.is_empty());
-    is_invisible && has_emitters
 }
 
 /// Collects `assets/<ns>/polytone/biome_id_mappers/<path>.json` tables for expanding
@@ -1322,11 +1196,7 @@ const PARTICLE_MODIFIER_EXPR_KEYS: &[&str] = &[
 ];
 
 fn rewrite_particle_json(json: &mut Json, globals: &GlobalExpressions) -> bool {
-    let mut changed = convert_numeric_colormap(json);
-    if rewrite_particle_value(json, globals, false) {
-        changed = true;
-    }
-    changed
+    rewrite_particle_value(json, globals, false)
 }
 
 fn rewrite_particle_modifier_json(json: &mut Json, globals: &GlobalExpressions) -> bool {
@@ -1334,54 +1204,16 @@ fn rewrite_particle_modifier_json(json: &mut Json, globals: &GlobalExpressions) 
         return false;
     };
     let mut changed = false;
-    // Convert flat numeric `"colormap": 6396257` into `"color": "6396257"` if no `color` is set.
-    if let Some(rgb_num) = obj.get("colormap").and_then(Json::as_i64)
-        && rgb_num >= 0
-    {
-        obj.remove("colormap");
-        obj.entry("color".to_owned())
-            .or_insert_with(|| Json::String((rgb_num & 0xFF_FFFF).to_string()));
-        changed = true;
-    }
     for &key in PARTICLE_MODIFIER_EXPR_KEYS {
         if let Some(Json::String(expr)) = obj.get_mut(key)
             && !looks_like_hex_color(expr)
-            && let Some(rewritten) = rewrite_particle_field_expr(key, expr, globals)
+            && let Some(rewritten) = rewrite_particle_expr(expr, globals)
         {
             *expr = rewritten;
             changed = true;
         }
     }
     changed
-}
-
-/// Converts a flat integer `"colormap": 6396257` on a custom particle definition into
-/// `initializer.{red,green,blue}` floats (`0.0..=1.0`), since Horizon's particle colormap
-/// loader only resolves named string colormaps.
-fn convert_numeric_colormap(json: &mut Json) -> bool {
-    let Some(obj) = json.as_object_mut() else {
-        return false;
-    };
-    let Some(rgb_num) = obj.get("colormap").and_then(Json::as_i64) else {
-        return false;
-    };
-    if rgb_num < 0 {
-        return false;
-    }
-    let rgb = (rgb_num as u32) & 0xFF_FFFF;
-    let r = f64::from((rgb >> 16) & 0xFF) / 255.0;
-    let g = f64::from((rgb >> 8) & 0xFF) / 255.0;
-    let b = f64::from(rgb & 0xFF) / 255.0;
-    obj.remove("colormap");
-    let init = obj
-        .entry("initializer".to_owned())
-        .or_insert_with(|| Json::Object(BTreeMap::new()));
-    if let Some(init_obj) = init.as_object_mut() {
-        init_obj.entry("red".to_owned()).or_insert(Json::Number(r));
-        init_obj.entry("green".to_owned()).or_insert(Json::Number(g));
-        init_obj.entry("blue".to_owned()).or_insert(Json::Number(b));
-    }
-    true
 }
 
 fn any_post_effect_uses_screenquad<F: Fn(&str) -> Option<Vec<u8>>>(
@@ -1408,11 +1240,7 @@ fn rewrite_particle_value(val: &mut Json, globals: &GlobalExpressions, inside_cu
             for (k, v) in map.iter_mut() {
                 if inside_customs || PARTICLE_EXPR_KEYS.contains(&k.as_str()) {
                     if let Json::String(s) = v
-                        && let Some(rewritten) = if inside_customs {
-                            rewrite_particle_expr(s, globals)
-                        } else {
-                            rewrite_particle_field_expr(k, s, globals)
-                        }
+                        && let Some(rewritten) = rewrite_particle_expr(s, globals)
                     {
                         *s = rewritten;
                         changed = true;
@@ -1449,6 +1277,13 @@ fn rewrite_particle_value(val: &mut Json, globals: &GlobalExpressions, inside_cu
     }
 }
 
+fn post_chain_target_effect(json: &Json) -> Option<&str> {
+    json.get("post_chain")
+        .or_else(|| json.get("post_effect"))
+        .or_else(|| json.get("shader"))
+        .and_then(Json::as_str)
+}
+
 fn any_post_chain_targets<F: Fn(&str) -> Option<Vec<u8>>>(
     files: &[String],
     overlay: &BTreeMap<String, Vec<u8>>,
@@ -1456,20 +1291,20 @@ fn any_post_chain_targets<F: Fn(&str) -> Option<Vec<u8>>>(
     target_effect: &str,
 ) -> bool {
     for path in files {
-        if is_polytone_kind(path, "post_chains")
+        if (is_polytone_kind(path, "post_chains") || is_polytone_kind(path, "post_shaders"))
             && let Some(json) = read_json(read, path)
             && !is_ignored(&json)
-            && let Some(effect) = json.get("post_chain").and_then(Json::as_str)
+            && let Some(effect) = post_chain_target_effect(&json)
             && normalize_id(effect) == target_effect
         {
             return true;
         }
     }
     for (path, bytes) in overlay {
-        if is_polytone_kind(path, "post_chains")
+        if (is_polytone_kind(path, "post_chains") || is_polytone_kind(path, "post_shaders"))
             && let Ok(text) = std::str::from_utf8(bytes)
             && let Ok(json) = Json::parse(text)
-            && let Some(effect) = json.get("post_chain").and_then(Json::as_str)
+            && let Some(effect) = post_chain_target_effect(&json)
             && normalize_id(effect) == target_effect
         {
             return true;
@@ -1694,7 +1529,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mirrors_post_shaders_and_synthesizes_end_of_frame_with_globals() {
+    fn rewrites_post_shaders_in_place_and_synthesizes_end_of_frame_with_globals() {
         let mut files_map: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         files_map.insert(
             "assets/vfx_desert/polytone/post_shaders/desert_mud.json".into(),
@@ -1720,10 +1555,14 @@ mod tests {
         let keys: Vec<String> = files_map.keys().cloned().collect();
         let overlay = augment_resource_pack(&keys, |p| files_map.get(p).cloned());
 
+        assert!(
+            !overlay.contains_key("assets/vfx_desert/polytone/post_chains/desert_mud.json"),
+            "Horizon loads post_shaders natively; do not mirror into post_chains"
+        );
         let desert_str = std::str::from_utf8(
             overlay
-                .get("assets/vfx_desert/polytone/post_chains/desert_mud.json")
-                .expect("desert_mud mirrored"),
+                .get("assets/vfx_desert/polytone/post_shaders/desert_mud.json")
+                .expect("desert_mud rewritten in place"),
         )
         .unwrap();
         assert!(desert_str.contains("p.skyLight() >= 15"));
@@ -1751,7 +1590,7 @@ mod tests {
     }
 
     #[test]
-    fn bridges_fluid_fog_lightmaps_inline_colormaps_particle_mods_and_optifine_colors() {
+    fn bridges_fluid_fog_inline_colormaps_particle_mods_and_optifine_colors() {
         let mut files_map: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         files_map.insert(
             "assets/fluid_colormaps/polytone/fluid_modifiers/water.json".into(),
@@ -1796,13 +1635,8 @@ mod tests {
         assert!(!fog.contains("colormap("));
         assert!(fog.contains("minecraft:visual/water_fog_end_distance"));
 
-        // Lightmap bridged
-        assert_eq!(
-            overlay
-                .get("assets/minecraft/optifine/lightmap/world0.png")
-                .map(Vec::as_slice),
-            Some(&[0x89, b'P', b'N', b'G'][..])
-        );
+        // Horizon loads polytone/lightmaps natively since #31917; do not mirror into optifine.
+        assert!(!overlay.contains_key("assets/minecraft/optifine/lightmap/world0.png"));
 
         // OptiFine color.properties bridged
         assert_eq!(
@@ -1898,8 +1732,12 @@ mod tests {
             "end_of_frame post_chain should be synthesized"
         );
         assert!(
-            overlay.contains_key("assets/vfx_desert/polytone/post_chains/desert_mud.json"),
-            "desert_mud post_shader should be mirrored"
+            !overlay.contains_key("assets/vfx_desert/polytone/post_chains/desert_mud.json"),
+            "post_shaders should be rewritten in place, not mirrored into post_chains"
+        );
+        assert!(
+            overlay.contains_key("assets/vfx_desert/polytone/post_shaders/desert_mud.json"),
+            "desert_mud post_shader should have its FrameHost expressions rewritten in place"
         );
         assert!(
             overlay.contains_key("assets/minecraft/shaders/core/sky.fsh"),
@@ -1935,36 +1773,7 @@ mod tests {
             overlay.contains_key("assets/minecraft/shaders/core/screenquad.vsh"),
             "screenquad.vsh alias must be emitted for 26.3 post_effect chains"
         );
-        let spruce = std::str::from_utf8(
-            overlay
-                .get("assets/leaves/polytone/custom_particles/spruce_leaves.json")
-                .expect("numeric colormap on spruce_leaves should be converted"),
-        )
-        .unwrap();
-        assert!(!spruce.contains("\"colormap\""));
-        assert!(spruce.contains("\"red\""));
 
-        // Verify all formerly over-512-token particle expressions fit under 512 tokens.
-        for (file, section, check_key) in [
-            ("assets/davidparticles/polytone/custom_particles/lightrays.json", "initializer", "size"),
-            ("assets/davidparticles/polytone/custom_particles/lightrays_night.json", "initializer", "size"),
-            ("assets/petals/polytone/custom_particles/pink_petals.json", "customs", "ground_y"),
-            ("assets/petals/polytone/custom_particles/wildflowers.json", "customs", "ground_y"),
-            ("assets/petals/polytone/custom_particles/leaf_litter.json", "customs", "ground_y"),
-            ("assets/petals/polytone/custom_particles/pink_petals.json", "ticker", "alpha"),
-            ("assets/petals/polytone/custom_particles/wildflowers.json", "ticker", "alpha"),
-            ("assets/petals/polytone/custom_particles/leaf_litter.json", "ticker", "alpha"),
-        ] {
-            let bytes = overlay.get(file).unwrap_or_else(|| panic!("{file} should be rewritten"));
-            let j = Json::parse(std::str::from_utf8(bytes).unwrap()).unwrap();
-            let expr = match section {
-                "initializer" => j.get("initializer").and_then(|o| o.get(check_key)).and_then(Json::as_str).unwrap(),
-                "ticker" => j.get("ticker").and_then(|o| o.get(check_key)).and_then(Json::as_str).unwrap(),
-                _ => j.get("initializer").and_then(|o| o.get("customs")).and_then(|o| o.get(check_key)).and_then(Json::as_str).unwrap(),
-            };
-            let tokens = crate::expr_rewrite::count_expr_tokens(expr);
-            assert!(tokens <= 500, "{file} {section}.{check_key} still has {tokens} tokens");
-        }
         let eof = std::str::from_utf8(
             &overlay["assets/polytone_plus/polytone/post_chains/end_of_frame.json"],
         )
@@ -2002,17 +1811,6 @@ mod tests {
         assert!(!nether.contains("biomeIndex("));
         assert!(nether.contains("o.biome()=='minecraft:basalt_deltas'"));
 
-        // Verify force_spawn, invisible emitters, and general custom particles limiter rules.
-        assert!(should_force_spawn_particle("davidparticles:default_rain"));
-        assert!(should_force_spawn_particle("davidparticles:de_thunder_rain"));
-        assert!(should_force_spawn_particle("davidparticles:rain_emitter"));
-        assert!(should_force_spawn_particle("davidparticles:desert_weather_emitter"));
-        assert!(should_bypass_particle_limiter("davidparticles:sand_mote", 2000.0));
-        assert!(should_bypass_particle_limiter("davidparticles:sand_mote_emit", 1800.0));
-        assert!(should_bypass_particle_limiter("davidparticles:dust", 400.0));
-        assert!(!should_bypass_particle_limiter("davidparticles:sand_mote", 5000.0));
-        assert!(should_bypass_particle_limiter("davidparticles:rain_emitter", 99999.0));
-
         // Verify procedural wind marker square is replaced with real gust sprites.
         let wind_tex = std::str::from_utf8(
             overlay
@@ -2042,5 +1840,6 @@ mod tests {
         )
         .unwrap();
         assert!(petals.contains("\"rotation_mode\":\"look_up\""));
+        assert!(!petals.contains("hasBlockTag("));
     }
 }
